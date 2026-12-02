@@ -90,8 +90,10 @@ fi
 
 # ---- build app ----
 cd /work
-make clean
-make CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" DEPS="$PREFIX" EXTRA_CFLAGS="$EXTRA_SDL_CFLAGS"
+if [ "${CLEAN:-0}" = "1" ]; then
+  make clean
+fi
+make -j"$(nproc)" CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" DEPS="$PREFIX" EXTRA_CFLAGS="$EXTRA_SDL_CFLAGS"
 cp vibe /tmp/vibe_usb
 
 echo "=== Binary inspection ==="

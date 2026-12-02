@@ -176,16 +176,18 @@ void dl_shutdown(void) {
 
 /* ---------------- search ---------------- */
 static void search_line(const char *line, void *ctx) {
-    (void)ctx;
+    int gen = ctx ? *(int *)ctx : 0;
     char b[1200]; snprintf(b, sizeof b, "%s", line);
     char *f[5] = { b, NULL, NULL, NULL, NULL }; int n = 1;
     for (char *p = b; *p && n < 5; p++) if (*p == '\t') { *p = 0; f[n++] = p + 1; }
+    int do_log = 0;
     pthread_mutex_lock(&mu);
-    if (search_logged < 3) { search_logged++; dl_log("search row: %s", line); }          /* raw rows, to see which fields YouTube gives us */
+    if (gen == search_gen && search_logged < 3) { search_logged++; do_log = 1; }
     pthread_mutex_unlock(&mu);
+    if (do_log) dl_log("search row: %s", line);                   /* raw rows, outside mu */
     if (n < 5 || strlen(f[0]) != 11) return;                      /* not a result row */
     pthread_mutex_lock(&mu);
-    if (nres < DL_MAXRES) {
+    if (gen == search_gen && nres < DL_MAXRES) {
         DlResult *r = &results[nres++];
         snprintf(r->id, sizeof r->id, "%s", f[0]);
         snprintf(r->title, sizeof r->title, "%s", f[1]);
@@ -196,31 +198,33 @@ static void search_line(const char *line, void *ctx) {
     pthread_mutex_unlock(&mu);
 }
 
-static int run_search(const char *target) {
+static int run_search(const char *target, int gen) {
     const char *a[40]; int n = 0;
     COMMON_ARGS(a, n)
     a[n++] = "--flat-playlist"; a[n++] = "--playlist-end"; a[n++] = "20";
     a[n++] = "--print"; a[n++] = "%(id)s\t%(title)s\t%(uploader,creator,artist)s\t%(channel,uploader)s\t%(duration)s";
     a[n++] = target; a[n] = NULL;
-    return spawn_lines(a, search_line, NULL);
+    return spawn_lines(a, search_line, &gen);
 }
 
 typedef struct { char *q; int gen; } SearchArg;
 
 static void *search_thread(void *arg) {
-    SearchArg *sa = arg; char *q = sa->q; free(sa);
+    SearchArg *sa = arg; char *q = sa->q; int gen = sa->gen; free(sa);
     char enc[400], url[500], ys[300];
     urlenc(q, enc, sizeof enc);
     snprintf(url, sizeof url, "https://music.youtube.com/search?q=%s", enc);
-    run_search(url);                                   /* YouTube Music search */
-    pthread_mutex_lock(&mu); int got = nres; pthread_mutex_unlock(&mu);
+    run_search(url, gen);                              /* YouTube Music search */
+    pthread_mutex_lock(&mu); int got = (gen == search_gen) ? nres : -1; pthread_mutex_unlock(&mu);
     if (got == 0) {                                    /* fallback: plain YouTube search */
         snprintf(ys, sizeof ys, "ytsearch20:%s", q);
-        run_search(ys);
+        run_search(ys, gen);
     }
     pthread_mutex_lock(&mu);
-    search_state = nres > 0 ? 2 : 3;
-    busy_search = 0;
+    if (gen == search_gen) {
+        search_state = nres > 0 ? 2 : 3;
+        busy_search = 0;
+    }
     pthread_mutex_unlock(&mu);
     free(q);
     return NULL;
@@ -453,7 +457,18 @@ int dl_enqueue(const char *input, const char *label) {
         snprintf(url, sizeof url, "https://music.youtube.com/watch?v=%.11s", in);
     }
     pthread_mutex_lock(&mu);
-    if (njobs >= DL_MAXJOB) { pthread_mutex_unlock(&mu); return 0; }
+    if (njobs >= DL_MAXJOB) {
+        /* Evict oldest completed/failed job to prevent permanent queue lockup */
+        int evict = -1;
+        for (int i = 0; i < njobs; i++) {
+            if (jobs[i].state == 2 || jobs[i].state == 3) { evict = i; break; }
+        }
+        if (evict < 0) { pthread_mutex_unlock(&mu); return 0; }
+        if (evict + 1 < njobs) {
+            memmove(&jobs[evict], &jobs[evict + 1], (size_t)(njobs - evict - 1) * sizeof(DlJob));
+        }
+        njobs--;
+    }
     DlJob *j = &jobs[njobs++];
     memset(j, 0, sizeof *j);
     snprintf(j->url, sizeof j->url, "%s", url);

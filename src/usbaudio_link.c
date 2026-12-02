@@ -91,11 +91,33 @@ static LinkPreset   g_presets[USBLINK_MAX_PRESETS];
 static int          g_preset_count = 0;
 static LinkSettings g_settings;
 
+typedef struct {
+    time_t sec;
+    long   nsec;
+    off_t  size;
+    ino_t  ino;
+    int    valid;
+} FileStamp;
+
+static int stamp_matches(const FileStamp *a, const struct stat *st) {
+    return a->valid && a->sec == st->st_mtime &&
+           a->nsec == st->st_mtim.tv_nsec &&
+           a->size == st->st_size && a->ino == st->st_ino;
+}
+
+static void stamp_set(FileStamp *a, const struct stat *st) {
+    a->sec = st->st_mtime;
+    a->nsec = st->st_mtim.tv_nsec;
+    a->size = st->st_size;
+    a->ino = st->st_ino;
+    a->valid = 1;
+}
+
 static unsigned int g_last_poll_ms = 0;
-static time_t       g_state_mtime = 0;
-static off_t        g_state_size = -1;
-static time_t       g_settings_mtime = 0;
-static time_t       g_presets_mtime = 0;
+static unsigned int g_last_app_probe_ms = 0;
+static FileStamp    g_state_stamp;
+static FileStamp    g_settings_stamp;
+static FileStamp    g_presets_stamp;
 static int          g_prev_alive = 0;
 static int          g_prev_connected = 0;
 static int          g_prev_card = -1;
@@ -402,8 +424,8 @@ static void load_app_presets_if_changed(int force) {
     snprintf(path, sizeof(path), "%s/presets.json", g_state.appdir);
     struct stat st;
     if (stat(path, &st) != 0) return;
-    if (!force && st.st_mtime == g_presets_mtime) return;
-    g_presets_mtime = st.st_mtime;
+    if (!force && stamp_matches(&g_presets_stamp, &st)) return;
+    stamp_set(&g_presets_stamp, &st);
 
     init_builtin_presets();
     char *txt = read_whole_file(path);
@@ -451,8 +473,8 @@ static void load_app_settings_if_changed(int force) {
         if (force) sync_preset_label_to_state();
         return;
     }
-    if (!force && st.st_mtime == g_settings_mtime) return;
-    g_settings_mtime = st.st_mtime;
+    if (!force && stamp_matches(&g_settings_stamp, &st)) return;
+    stamp_set(&g_settings_stamp, &st);
 
     settings_default(&g_settings);
     char *txt = read_whole_file(path);
@@ -494,8 +516,10 @@ static void load_app_settings_if_changed(int force) {
 }
 
 static int save_app_settings_and_shm(void) {
+    int shm_ok = 0;
+    int file_ok = 1;
     /* 1. Write /tmp/usbeq_params.bin immediately for zero-latency live EQ switch */
-    int fd = open(USBEQ_SHM_PATH, O_RDWR | O_CREAT, 0644);
+    int fd = open(USBEQ_SHM_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) != 0 || (size_t)st.st_size != sizeof(UsbEqShm)) {
@@ -529,6 +553,7 @@ static int save_app_settings_and_shm(void) {
             __sync_synchronize();
             dst->version = next_ver;
             munmap(dst, sizeof(UsbEqShm));
+            shm_ok = 1;
         }
     }
 
@@ -548,27 +573,28 @@ static int save_app_settings_and_shm(void) {
         char *out = cJSON_Print(root);
         cJSON_Delete(root);
         if (out) {
-            write_file_atomic(path, out);
+            if (write_file_atomic(path, out) != 0) file_ok = 0;
             free(out);
             struct stat st;
-            if (stat(path, &st) == 0) g_settings_mtime = st.st_mtime;
+            if (file_ok && stat(path, &st) == 0) stamp_set(&g_settings_stamp, &st);
+        } else {
+            file_ok = 0;
         }
     }
 
     /* 3. Notify usbaudio_daemon to reload */
-    int rfd = open(USBEQ_RELOAD_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int rfd = open(USBEQ_RELOAD_FLAG, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (rfd >= 0) close(rfd);
 
     sync_preset_label_to_state();
-    return 0;
+    return (shm_ok || file_ok) ? 0 : -1;
 }
 
 static void parse_state_json_if_changed(int force) {
     struct stat st;
     if (stat(USBEQ_STATE_PATH, &st) != 0) return;
-    if (!force && st.st_mtime == g_state_mtime && st.st_size == g_state_size) return;
-    g_state_mtime = st.st_mtime;
-    g_state_size = st.st_size;
+    if (!force && stamp_matches(&g_state_stamp, &st)) return;
+    stamp_set(&g_state_stamp, &st);
 
     char *txt = read_whole_file(USBEQ_STATE_PATH);
     if (!txt) return;
@@ -646,11 +672,11 @@ void usbaudio_link_init(void) {
     if (detect_installed_appdir(g_state.appdir, sizeof(g_state.appdir))) {
         g_state.app_installed = 1;
     }
-    g_state_mtime = 0;
-    g_state_size = -1;
-    g_settings_mtime = 0;
-    g_presets_mtime = 0;
+    memset(&g_state_stamp, 0, sizeof(g_state_stamp));
+    memset(&g_settings_stamp, 0, sizeof(g_settings_stamp));
+    memset(&g_presets_stamp, 0, sizeof(g_presets_stamp));
     g_last_poll_ms = 0;
+    g_last_app_probe_ms = 0;
 
     usbaudio_link_poll(0, 0, 1, NULL);
     g_prev_alive = g_state.daemon_alive;
@@ -668,7 +694,12 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
     }
     g_last_poll_ms = now_ms ? now_ms : 1u;
 
-    int pid = detect_daemon_pid();
+    int pid = 0;
+    if (!force && g_prev_alive && g_state.daemon_pid > 1 && kill((pid_t)g_state.daemon_pid, 0) == 0) {
+        pid = g_state.daemon_pid;
+    } else {
+        pid = detect_daemon_pid();
+    }
     int alive = (pid > 0 && access(USBEQ_STATE_PATH, R_OK) == 0);
     g_state.daemon_alive = alive;
     g_state.daemon_pid = alive ? pid : 0;
@@ -688,7 +719,8 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
         g_state.card_index = -1;
         g_state.card_name[0] = '\0';
         g_state.num_supported_rates = 0;
-        if (!g_state.app_installed) {
+        if (!g_state.app_installed && (force || g_last_app_probe_ms == 0 || (now_ms - g_last_app_probe_ms) >= 30000u)) {
+            g_last_app_probe_ms = now_ms ? now_ms : 1u;
             if (detect_installed_appdir(g_state.appdir, sizeof(g_state.appdir))) {
                 g_state.app_installed = 1;
             }

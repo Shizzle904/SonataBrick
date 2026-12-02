@@ -10,6 +10,7 @@
 #include <libavutil/avutil.h>
 #include <math.h>
 #include <pthread.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -174,6 +175,9 @@ static void scan_dir(const char *dir) {
     struct dirent *e;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;           /* skips ._AppleDouble junk too */
+#ifdef DT_REG
+        if (e->d_type == DT_REG && !ext_ok(e->d_name)) continue;
+#endif
         char p[512];
         if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p) continue;
         struct stat st;
@@ -575,6 +579,10 @@ int tags_write(const char *path, const Tags *t, char *err, size_t en) {
     avformat_close_input(&vc);
     if (!has_audio || (in_dur > 0 && out_dur > 0 && fabs(in_dur - out_dur) > 1.5)) { snprintf(err, en, "%s", TR("新文件校验失败，已保留原文件", "The new file didn't verify; original kept")); goto end; }
 
+    {
+        int sfd = open(tmp, O_RDONLY);
+        if (sfd >= 0) { fsync(sfd); close(sfd); }
+    }
     if (rename(path, bak) != 0) { snprintf(err, en, "%s", TR("无法替换原文件", "Couldn't replace the original")); goto end; }
     if (rename(tmp, path) != 0) { rename(bak, path); snprintf(err, en, "%s", TR("无法替换原文件", "Couldn't replace the original")); goto end; }
     unlink(bak);
@@ -597,6 +605,13 @@ int lib_cache_update_song(const char *cache_file, int song_idx) {
     struct stat st;
     if (stat(sg->path, &st) != 0) return -1;
 
+    char s_title[128], s_artist[128], s_album[128], s_aa[128];
+    cpy(s_title, sizeof(s_title), sg->title);
+    cpy(s_artist, sizeof(s_artist), sg->artist);
+    cpy(s_album, sizeof(s_album), sg->album);
+    cpy(s_aa, sizeof(s_aa), sg->albumartist);
+    size_t path_len = strlen(sg->path);
+
     char tmp[600];
     snprintf(tmp, sizeof(tmp), "%s.tmp", cache_file);
     FILE *in = fopen(cache_file, "r");
@@ -611,11 +626,11 @@ int lib_cache_update_song(const char *cache_file, int song_idx) {
         char line[2048];
         while (fgets(line, sizeof(line), in)) {
             char *tab = strchr(line, '\t');
-            if (tab && (size_t)(tab - line) == strlen(sg->path) &&
-                strncmp(line, sg->path, (size_t)(tab - line)) == 0) {
+            if (tab && (size_t)(tab - line) == path_len &&
+                strncmp(line, sg->path, path_len) == 0) {
                 fprintf(out, "%s\t%lld\t%lld\t%s\t%s\t%s\t%s\n",
                         sg->path, (long long)st.st_mtime, (long long)st.st_size,
-                        sg->title, sg->artist, sg->album, sg->albumartist);
+                        s_title, s_artist, s_album, s_aa);
                 replaced = 1;
             } else {
                 fputs(line, out);
@@ -626,9 +641,10 @@ int lib_cache_update_song(const char *cache_file, int song_idx) {
     if (!replaced) {
         fprintf(out, "%s\t%lld\t%lld\t%s\t%s\t%s\t%s\n",
                 sg->path, (long long)st.st_mtime, (long long)st.st_size,
-                sg->title, sg->artist, sg->album, sg->albumartist);
+                s_title, s_artist, s_album, s_aa);
     }
     int err = fflush(out);
+    if (err == 0) fsync(fileno(out));
     fclose(out);
     if (err != 0 || rename(tmp, cache_file) != 0) {
         unlink(tmp);

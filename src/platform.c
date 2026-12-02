@@ -39,41 +39,37 @@ static pid_t g_stopped_pids[32];
 static int   g_stopped_n = 0;
 static int   g_daemons_paused = 0;
 
-static void pause_matching_daemons(const char *pat) {
-    DIR *dir = opendir("/proc");
-    if (!dir) return;
-    pid_t self = getpid();
-    struct dirent *de;
-    while ((de = readdir(dir)) != NULL) {
-        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        pid_t pid = (pid_t)atoi(de->d_name);
-        if (pid <= 1 || pid == self) continue;
-        char path[64];
-        snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
-        FILE *f = fopen(path, "r");
-        if (!f) continue;
-        char cmd[512];
-        size_t nr = fread(cmd, 1, sizeof(cmd) - 1, f);
-        fclose(f);
-        if (nr == 0) continue;
-        for (size_t i = 0; i < nr; i++) {
-            if (cmd[i] == '\0') cmd[i] = ' ';
-        }
-        cmd[nr] = '\0';
-        if (strstr(cmd, pat) != NULL) {
-            if (kill(pid, SIGSTOP) == 0 && g_stopped_n < 32) {
-                g_stopped_pids[g_stopped_n++] = pid;
-            }
-        }
-    }
-    closedir(dir);
-}
-
 static void system_daemons_pause(void) {
     if (g_daemons_paused) return;
     g_stopped_n = 0;
-    pause_matching_daemons("led_daemon.sh");
-    pause_matching_daemons("cpumax_boot.sh");
+    DIR *dir = opendir("/proc");
+    if (dir) {
+        pid_t self = getpid();
+        struct dirent *de;
+        while ((de = readdir(dir)) != NULL) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            pid_t pid = (pid_t)atoi(de->d_name);
+            if (pid <= 1 || pid == self) continue;
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+            FILE *f = fopen(path, "r");
+            if (!f) continue;
+            char cmd[512];
+            size_t nr = fread(cmd, 1, sizeof(cmd) - 1, f);
+            fclose(f);
+            if (nr == 0) continue;
+            for (size_t i = 0; i < nr; i++) {
+                if (cmd[i] == '\0') cmd[i] = ' ';
+            }
+            cmd[nr] = '\0';
+            if (strstr(cmd, "led_daemon.sh") != NULL || strstr(cmd, "cpumax_boot.sh") != NULL) {
+                if (kill(pid, SIGSTOP) == 0 && g_stopped_n < 32) {
+                    g_stopped_pids[g_stopped_n++] = pid;
+                }
+            }
+        }
+        closedir(dir);
+    }
     FILE *f = fopen(STOPPED_PIDS_FILE, "w");
     if (f) {
         for (int i = 0; i < g_stopped_n; i++) {
@@ -111,18 +107,32 @@ static int dim_brightness = 2;
 static int dim_overlay_alpha = 165;
 static int led_dim_scale = 15;
 
-static int bl_read(void) {
-    glob_t g;
-    int v = -1;
-    if (glob("/sys/class/backlight/*/brightness", 0, NULL, &g) == 0) {
-        if (g.gl_pathc > 0) {
-            FILE *f = fopen(g.gl_pathv[0], "r");
-            if (f) {
-                if (fscanf(f, "%d", &v) != 1) v = -1;
-                fclose(f);
+static char bl_sysfs_path[160] = "";
+static int  bl_sysfs_probed = 0;
+
+static const char *bl_get_sysfs_path(void) {
+    if (!bl_sysfs_probed) {
+        bl_sysfs_probed = 1;
+        glob_t g;
+        if (glob("/sys/class/backlight/*/brightness", 0, NULL, &g) == 0) {
+            if (g.gl_pathc > 0) {
+                snprintf(bl_sysfs_path, sizeof(bl_sysfs_path), "%s", g.gl_pathv[0]);
             }
+            globfree(&g);
         }
-        globfree(&g);
+    }
+    return bl_sysfs_path[0] ? bl_sysfs_path : NULL;
+}
+
+static int bl_read(void) {
+    int v = -1;
+    const char *bp = bl_get_sysfs_path();
+    if (bp) {
+        FILE *f = fopen(bp, "r");
+        if (f) {
+            if (fscanf(f, "%d", &v) != 1) v = -1;
+            fclose(f);
+        }
         return v;
     }
     FILE *f = fopen("/sys/class/disp/disp/attr/lcdbl", "r");
@@ -144,13 +154,10 @@ static int bl_read(void) {
 }
 
 static void bl_write(int v) {
-    glob_t g;
-    if (glob("/sys/class/backlight/*/brightness", 0, NULL, &g) == 0) {
-        if (g.gl_pathc > 0) {
-            FILE *f = fopen(g.gl_pathv[0], "w");
-            if (f) { fprintf(f, "%d", v); fclose(f); }
-        }
-        globfree(&g);
+    const char *bp = bl_get_sysfs_path();
+    if (bp) {
+        FILE *f = fopen(bp, "w");
+        if (f) { fprintf(f, "%d", v); fclose(f); }
         return;
     }
     FILE *f = fopen("/sys/class/disp/disp/attr/lcdbl", "w");
@@ -158,7 +165,7 @@ static void bl_write(int v) {
 }
 
 static void disp_backlight(int on) { /* DISP_LCD_BACKLIGHT_ENABLE=0x104, DISABLE=0x105 */
-    int fd = open("/dev/disp", O_RDWR);
+    int fd = open("/dev/disp", O_RDWR | O_CLOEXEC);
     if (fd < 0) return;
     unsigned long args[4] = { 0, 0, 0, 0 };
     if (ioctl(fd, on ? 0x104UL : 0x105UL, args)) {}
@@ -166,7 +173,7 @@ static void disp_backlight(int on) { /* DISP_LCD_BACKLIGHT_ENABLE=0x104, DISABLE
 }
 
 static int disp_get_brightness(void) { /* DISP_LCD_GET_BRIGHTNESS=0x103 */
-    int fd = open("/dev/disp", O_RDWR);
+    int fd = open("/dev/disp", O_RDWR | O_CLOEXEC);
     if (fd < 0) return -1;
     unsigned long args[4] = { 0, 0, 0, 0 };
     int v = ioctl(fd, 0x103UL, args);
@@ -300,11 +307,29 @@ static LedMode led_cfg_mode = LED_MODE_VU;
 static int     led_screen_off_dark = 0;
 static int     led_hw_state = 0; /* 0 = stock, 1 = active frame/sync, 2 = forced off */
 static int     led_has_frame = -1;
+static int     led_frame_fd = -1;
 static char    led_last_frame[256] = "";
 static Uint32  led_last_ms = 0;
 static Uint32  led_last_drift_ms = 0;
 static Uint32  led_json_ms = 0;
 static int     led_stock_on = 1;
+
+static void led_frame_write(const char *frame) {
+    if (led_frame_fd < 0) {
+        led_frame_fd = open("/sys/class/led_anim/frame_hex", O_WRONLY | O_CLOEXEC);
+    }
+    if (led_frame_fd >= 0) {
+        size_t len = strlen(frame);
+        if (pwrite(led_frame_fd, frame, len, 0) < 0) {
+            close(led_frame_fd);
+            led_frame_fd = -1;
+        } else {
+            return;
+        }
+    }
+    FILE *f = fopen("/sys/class/led_anim/frame_hex", "w");
+    if (f) { fputs(frame, f); fclose(f); }
+}
 
 static void led_put(const char *path, const char *val) {
     FILE *f = fopen(path, "w");
@@ -573,7 +598,7 @@ void platform_led_update(SDL_Color accent, float vu_l, float vu_r, int playing,
                  hm, hm, hm, hm, hm, hm, hm, hm, hm);
         if (strcmp(frame, led_last_frame) != 0) {
             snprintf(led_last_frame, sizeof(led_last_frame), "%s", frame);
-            led_put("/sys/class/led_anim/frame_hex", frame);
+            led_frame_write(frame);
         }
     } else {
         char key[32];
@@ -701,9 +726,23 @@ static const char *cpu_pick_gov(int want_perf) {
     return cpu_saved_gov[0] ? cpu_saved_gov : "ondemand";
 }
 
+static int cpu_write_str_checked(const char *path, const char *val) {
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
+    int ok = (fputs(val, f) != EOF);
+    fclose(f);
+    return ok;
+}
+
+static int cpu_write_int_checked(const char *path, int val) {
+    char b[32];
+    snprintf(b, sizeof(b), "%d", val);
+    return cpu_write_str_checked(path, b);
+}
+
 static void cpu_write_gov(const char *gov) {
     if (!gov || !gov[0]) return;
-    cpu_write_str(CPU_GOV_PATHS[0], gov);
+    if (cpu_write_str_checked(CPU_GOV_PATHS[0], gov)) return;
     for (int i = 0; i < 4; i++) {
         char p[96];
         snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor", i);
@@ -716,24 +755,27 @@ static void cpu_write_freq_range(int min_khz, int max_khz) {
     if (min_khz > max_khz) min_khz = max_khz;
     int floor_khz = (cpu_navail > 0 && cpu_avail[0] < min_khz) ? cpu_avail[0] : min_khz;
 
-    cpu_write_int("/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", floor_khz);
-    for (int i = 0; i < 4; i++) {
-        char p[96];
-        snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_min_freq", i);
-        cpu_write_int(p, floor_khz);
-    }
-    cpu_write_int("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", max_khz);
-    for (int i = 0; i < 4; i++) {
-        char p[96];
-        snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
-        cpu_write_int(p, max_khz);
-    }
-    if (min_khz != floor_khz) {
-        cpu_write_int("/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", min_khz);
+    if (!cpu_write_int_checked("/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", floor_khz)) {
         for (int i = 0; i < 4; i++) {
             char p[96];
             snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_min_freq", i);
-            cpu_write_int(p, min_khz);
+            cpu_write_int(p, floor_khz);
+        }
+    }
+    if (!cpu_write_int_checked("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", max_khz)) {
+        for (int i = 0; i < 4; i++) {
+            char p[96];
+            snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
+            cpu_write_int(p, max_khz);
+        }
+    }
+    if (min_khz != floor_khz) {
+        if (!cpu_write_int_checked("/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", min_khz)) {
+            for (int i = 0; i < 4; i++) {
+                char p[96];
+                snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_min_freq", i);
+                cpu_write_int(p, min_khz);
+            }
         }
     }
 }
@@ -757,21 +799,24 @@ void platform_cpu_init(void) {
     cpu_applied_khz = cpu_saved_max;
 }
 
+static int cpu_hw_restored = 0;
+
 static void cpu_restore_stock_only(void) {
     if (!cpu_inited) return;
     if (cpu_saved_min > 0 && cpu_saved_max > 0) {
         cpu_write_freq_range(cpu_saved_min, cpu_saved_max);
     }
     if (cpu_saved_gov[0]) cpu_write_gov(cpu_saved_gov);
+    cpu_hw_restored = 1;
 }
 
 void platform_cpu_shutdown(void) {
     eco_restore_screen_on();
     if (!cpu_inited) return;
-    if (cpu_mode != CPU_MODE_DEFAULT) {
+    if (cpu_mode != CPU_MODE_DEFAULT && !cpu_hw_restored) {
         cpu_restore_stock_only();
-        cpu_mode = CPU_MODE_DEFAULT;
     }
+    cpu_mode = CPU_MODE_DEFAULT;
 }
 
 static void cpu_apply_current_mode(void) {
@@ -781,6 +826,7 @@ static void cpu_apply_current_mode(void) {
         cpu_applied_khz = cpu_saved_max;
         return;
     }
+    cpu_hw_restored = 0;
     int min_khz = (cpu_navail > 0) ? cpu_avail[0] : 408000;
     int max_khz = (cpu_navail > 0) ? cpu_avail[cpu_navail - 1] : 2000000;
     const char *gov = NULL;
@@ -1023,6 +1069,7 @@ void platform_leave_foreground(void) {
     eco_restore_screen_on();
     cpu_restore_stock_only();
     platform_led_shutdown();
+    if (led_frame_fd >= 0) { close(led_frame_fd); led_frame_fd = -1; }
     system_daemons_resume();
 }
 

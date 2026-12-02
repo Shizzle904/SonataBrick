@@ -64,12 +64,22 @@ def sync_to_nas(nas_share):
 
     src_dir = os.path.join(LOCAL_ROOT, "src")
     dst_src = os.path.join(nas_share, "src")
-    os.makedirs(dst_src, exist_ok=True)
-    for fname in os.listdir(src_dir):
-        s = os.path.join(src_dir, fname)
-        d = os.path.join(dst_src, fname)
-        if os.path.isfile(s):
-            shutil.copy2(s, d)
+    if os.path.exists(dst_src):
+        shutil.rmtree(dst_src)
+    for root, _, files in os.walk(src_dir):
+        rel = os.path.relpath(root, src_dir)
+        target_dir = os.path.join(dst_src, rel) if rel != "." else dst_src
+        os.makedirs(target_dir, exist_ok=True)
+        for fname in files:
+            s = os.path.join(root, fname)
+            d = os.path.join(target_dir, fname)
+            if fname.endswith((".c", ".h")):
+                with open(s, "rb") as f:
+                    data = f.read().replace(b"\r\n", b"\n")
+                with open(d, "wb") as f:
+                    f.write(data)
+            else:
+                shutil.copy2(s, d)
 
     pkg_dir = os.path.join(LOCAL_ROOT, "pkg")
     dst_pkg = os.path.join(nas_share, "pkg")

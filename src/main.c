@@ -339,10 +339,17 @@ static int draw_text_vcenter_a(int f, const char *s, int x, int box_y, int box_h
     return draw_text_a(f, s, x, y, maxw, align, c, alpha);
 }
 
-/* V3: Selected-item smooth marquee (0.8s hold, 36px/s scroll, clipped) */
-static uint32_t g_marquee_key = 0;
-static Uint32   g_marquee_t0 = 0;
-static int      g_marquee_active = 0;
+/* V3/P2: Selected-item smooth marquee (0.8s hold, 36px/s scroll, clipped, zero idle 30fps burn) */
+#define MARQUEE_SLOTS 4
+typedef struct { uint32_t key; Uint32 t0; uint32_t last_frame; } MarqueeSlot;
+static MarqueeSlot g_mq_slots[MARQUEE_SLOTS];
+static Uint32      g_marquee_next_ms = 0;
+
+static void marquee_schedule(Uint32 target_ms) {
+    if (g_marquee_next_ms == 0 || (int32_t)(target_ms - g_marquee_next_ms) < 0) {
+        g_marquee_next_ms = target_ms;
+    }
+}
 
 static int draw_text_marquee(int f, const char *s, int x, int y, int maxw, SDL_Color c) {
     if (!ren || !s || !*s || maxw <= 0) return 0;
@@ -353,12 +360,20 @@ static int draw_text_marquee(int f, const char *s, int x, int y, int maxw, SDL_C
         SDL_RenderCopy(ren, t->t, NULL, &d);
         return 0;
     }
-    uint32_t k = 2166136261u;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) k = (k ^ *p) * 16777619u;
-    k ^= (uint32_t)(f * 131 + maxw * 17 + x * 7);
+    uint32_t k = fnv1a_str(s) ^ (uint32_t)(f * 131 + maxw * 17 + x * 7 + y * 3);
     Uint32 now = SDL_GetTicks();
-    if (k != g_marquee_key) { g_marquee_key = k; g_marquee_t0 = now; }
-    Uint32 elapsed = now - g_marquee_t0;
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < MARQUEE_SLOTS; i++) {
+        if (g_mq_slots[i].key == k) { slot = i; break; }
+        if (g_mq_slots[i].last_frame < g_mq_slots[oldest].last_frame) oldest = i;
+    }
+    if (slot < 0) {
+        slot = oldest;
+        g_mq_slots[slot].key = k;
+        g_mq_slots[slot].t0 = now;
+    }
+    g_mq_slots[slot].last_frame = frame_no;
+    Uint32 elapsed = now - g_mq_slots[slot].t0;
     int overflow = t->w - maxw + S(16);
     Uint32 pause_start = 800u, pause_end = 1000u;
     int spd = S(36); if (spd < 18) spd = 18;
@@ -367,9 +382,16 @@ static int draw_text_marquee(int f, const char *s, int x, int y, int maxw, SDL_C
     Uint32 cycle = pause_start + scroll_ms + pause_end;
     Uint32 phase = elapsed % cycle;
     int offset = 0;
-    if (phase > pause_start) {
+    if (phase < pause_start) {
+        offset = 0;
+        marquee_schedule(now + (pause_start - phase));
+    } else if (phase < pause_start + scroll_ms) {
         Uint32 p = phase - pause_start;
-        offset = (p < scroll_ms) ? (int)((Uint64)overflow * p / scroll_ms) : overflow;
+        offset = (int)((Uint64)overflow * p / scroll_ms);
+        marquee_schedule(now + 33u);
+    } else {
+        offset = overflow;
+        marquee_schedule(now + (cycle - phase));
     }
     SDL_bool had_clip = SDL_RenderIsClipEnabled(ren);
     SDL_Rect prev_clip;
@@ -385,7 +407,6 @@ static int draw_text_marquee(int f, const char *s, int x, int y, int maxw, SDL_C
     SDL_Rect d = { x - offset, y, t->w, t->hgt };
     SDL_RenderCopy(ren, t->t, NULL, &d);
     SDL_RenderSetClipRect(ren, had_clip ? &prev_clip : NULL);
-    g_marquee_active = 1;
     return 1;
 }
 
@@ -447,7 +468,11 @@ static void tri(int cx, int cy, int h, int dir, int r, int g, int b) {
 static SDL_Texture **th_tex; static uint8_t *th_state; static uint32_t *th_used, *th_col;
 static int th_loaded, inflight, th_n, lbusy; static uint32_t frame_no;
 static SDL_Texture *now_tex, *blur_tex;
-static SDL_Texture *glow_tex; static int glow_sz, glow_n;
+typedef struct { SDL_Texture *tex; int sz, n; } GlowSlot;
+static GlowSlot glow_slots[2];
+static int glow_next_slot = 0;
+static SDL_Texture *g_wifi_tex = NULL;
+static int g_wifi_tex_sz = 0;
 static uint32_t now_col;
 static int now_wanted = -1, now_state;      /* 0 none, 1 pending, 2 loaded, 3 no art */
 
@@ -944,6 +969,7 @@ static const char *music_root = DEFAULT_MUSIC;
 /* what was playing last time (resume.cfg), and how the current queue was built (so it can be rebuilt) */
 static int q_kind;                                        /* 1=Songs, 2=Album+rest, 3=Whole lib, 4=Playlist, 5=Folder */
 static char q_pl_name[64], rs_pl_name[64];
+static char q_folder_dir[512], rs_folder_dir[512];
 static int rs_valid, rs_kind, rs_shuffle, rs_repeat; static double rs_pos; static char rs_path[512];
 static Uint32 last_input;            /* ticks of the last button event (for audio.log) */
 static int usb_on, usb_dirty;      /* USB Music (MTP) mode; dirty = library may have changed */
@@ -1349,12 +1375,16 @@ static void round_gfx_prewarm(void) {
 static void gfx_shutdown(void) {
     tc_clear();
     round_cache_clear();
-    if (th_tex) for (int i = 0; i < g_nsongs; i++) {
+    if (th_tex) for (int i = 0; i < th_n; i++) {
         if (th_tex[i]) { SDL_DestroyTexture(th_tex[i]); th_tex[i] = NULL; }
         th_state[i] = 0;
     }
     th_loaded = 0;
-    if (glow_tex) { SDL_DestroyTexture(glow_tex); glow_tex = NULL; glow_sz = 0; }
+    for (int i = 0; i < 2; i++) {
+        if (glow_slots[i].tex) { SDL_DestroyTexture(glow_slots[i].tex); glow_slots[i].tex = NULL; }
+        glow_slots[i].sz = 0; glow_slots[i].n = 0;
+    }
+    if (g_wifi_tex) { SDL_DestroyTexture(g_wifi_tex); g_wifi_tex = NULL; g_wifi_tex_sz = 0; }
     if (now_tex) { SDL_DestroyTexture(now_tex); now_tex = NULL; }
     if (blur_tex) { SDL_DestroyTexture(blur_tex); blur_tex = NULL; }
     now_wanted = -1; now_state = 0;
@@ -1452,7 +1482,11 @@ static void draw_placeholder(int x, int y, int sz, int big) {
 /* ---------- neon glow (color follows the highlighted album's art) ---------- */
 static float gcol[3] = { 0, 220, 255 };
 static int gtarget[3] = { 0, 220, 255 };
-static uint32_t th_color(int song) { uint32_t c = th_col[song]; return c ? c : 0x00DCFFu; }
+static uint32_t th_color(int song) {
+    if (song < 0 || song >= th_n || !th_col) return 0x00DCFFu;
+    uint32_t c = th_col[song];
+    return c ? c : 0x00DCFFu;
+}
 static void glow_target(uint32_t c) { gtarget[0] = (c >> 16) & 255; gtarget[1] = (c >> 8) & 255; gtarget[2] = c & 255; }
 static void glow_step(void) {
     for (int i = 0; i < 3; i++) {
@@ -1481,13 +1515,17 @@ static void glow_rect(int x, int y, int w, int h) {
     glow_round(x, y, w, h, S(12));
 }
 
-/* Thick rounded glow for the grid selection: pre-rendered once, tinted with the glow color, added on top. */
-static void ensure_glow(int Ts) {
-    if (glow_tex && glow_sz == Ts) return;
-    if (glow_tex) { SDL_DestroyTexture(glow_tex); glow_tex = NULL; }
+/* Thick rounded glow for the grid selection: 2-slot cache (Browse Grid + Search) to avoid rebuild thrashing. */
+static GlowSlot *ensure_glow(int Ts) {
+    for (int i = 0; i < 2; i++) {
+        if (glow_slots[i].tex && glow_slots[i].sz == Ts) return &glow_slots[i];
+    }
+    int slot = glow_next_slot;
+    glow_next_slot = (glow_next_slot + 1) & 1;
+    if (glow_slots[slot].tex) { SDL_DestroyTexture(glow_slots[slot].tex); glow_slots[slot].tex = NULL; }
     int M = S(48), N = Ts + 2 * M, r = Ts * 12 / 100;
     uint8_t *px = malloc((size_t)N * N * 4);
-    if (!px) return;
+    if (!px) return NULL;
     float hs = Ts / 2.f, core = S(6), sigma = S(20);
     for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
         float fx = fabsf(x + 0.5f - N / 2.f) - (hs - r), fy = fabsf(y + 0.5f - N / 2.f) - (hs - r);
@@ -1501,26 +1539,33 @@ static void ensure_glow(int Ts) {
         uint8_t *p = px + ((size_t)y * N + x) * 4;
         p[0] = p[1] = p[2] = 255; p[3] = (uint8_t)(a * 255);
     }
-    glow_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, N, N);
-    if (glow_tex) { SDL_UpdateTexture(glow_tex, NULL, px, N * 4); SDL_SetTextureBlendMode(glow_tex, SDL_BLENDMODE_ADD); glow_sz = Ts; glow_n = N; }
+    SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, N, N);
+    if (tex) {
+        SDL_UpdateTexture(tex, NULL, px, N * 4);
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_ADD);
+        glow_slots[slot].tex = tex;
+        glow_slots[slot].sz = Ts;
+        glow_slots[slot].n = N;
+    }
     free(px);
+    return glow_slots[slot].tex ? &glow_slots[slot] : NULL;
 }
 static void draw_big_glow(int cx, int cy, int Ts, float amt) {
     if (amt <= 0.01f) return;
-    ensure_glow(Ts);
-    if (!glow_tex) return;
+    GlowSlot *gs = ensure_glow(Ts);
+    if (!gs || !gs->tex) return;
     float f = (1.f + 0.12f * amt) / 1.12f;
-    int dw = (int)(glow_n * f);
+    int dw = (int)(gs->n * f);
     SDL_Rect d = { cx - dw / 2, cy - dw / 2, dw, dw };
     int strips = grad_on() ? 8 : 1;                           /* gradient themes: draw the glow in vertical strips, each tinted along the gradient */
     for (int pass = 0; pass < 2; pass++) {
-        SDL_SetTextureAlphaMod(glow_tex, (Uint8)((pass ? 100 : 255) * amt));     /* second, weaker pass: bleed onto neighbors */
+        SDL_SetTextureAlphaMod(gs->tex, (Uint8)((pass ? 100 : 255) * amt));     /* second, weaker pass: bleed onto neighbors */
         for (int i = 0; i < strips; i++) {
             int r, g, b; grad_rgb((i + 0.5f) / strips, &r, &g, &b);
-            SDL_SetTextureColorMod(glow_tex, (Uint8)r, (Uint8)g, (Uint8)b);
-            SDL_Rect sr = { glow_n * i / strips, 0, glow_n * (i + 1) / strips - glow_n * i / strips, glow_n };
+            SDL_SetTextureColorMod(gs->tex, (Uint8)r, (Uint8)g, (Uint8)b);
+            SDL_Rect sr = { gs->n * i / strips, 0, gs->n * (i + 1) / strips - gs->n * i / strips, gs->n };
             SDL_Rect dr = { d.x + dw * i / strips, d.y, d.x + dw * (i + 1) / strips - (d.x + dw * i / strips), dw };
-            if (strips == 1) SDL_RenderCopy(ren, glow_tex, NULL, &d); else SDL_RenderCopy(ren, glow_tex, &sr, &dr);
+            if (strips == 1) SDL_RenderCopy(ren, gs->tex, NULL, &d); else SDL_RenderCopy(ren, gs->tex, &sr, &dr);
         }
     }
 }
@@ -1675,11 +1720,16 @@ static int pl_add_path(int pi, const char *path) {            /* 1 added, 0 alre
     P->p[P->n] = strdup(path); if (!P->p[P->n]) return -1;
     P->n++; return 1;
 }
-static void pl_remove_at(int pi, int j) { Playlist *P = &pls[pi]; free(P->p[j]); memmove(&P->p[j], &P->p[j + 1], (size_t)(P->n - j - 1) * sizeof *P->p); P->n--; }
+static uint8_t *fav_flags = NULL;
+static int      fav_flags_n = 0;
+static int      fav_flags_dirty = 1;
+static void fav_invalidate(void) { fav_flags_dirty = 1; }
+static void pl_remove_at(int pi, int j) { Playlist *P = &pls[pi]; free(P->p[j]); memmove(&P->p[j], &P->p[j + 1], (size_t)(P->n - j - 1) * sizeof *P->p); P->n--; fav_invalidate(); }
 static void pl_delete(int pi) {
     for (int j = 0; j < pls[pi].n; j++) free(pls[pi].p[j]);
     free(pls[pi].p);
     memmove(&pls[pi], &pls[pi + 1], (size_t)(npl - pi - 1) * sizeof *pls); npl--;
+    fav_invalidate();
 }
 static void pl_load(void) {
     FILE *f = fopen("playlists.cfg", "r"); if (!f) return;
@@ -1690,6 +1740,7 @@ static void pl_load(void) {
         if (line[0] == '#') cur = pl_new(line + 1); else if (cur >= 0) pl_add_path(cur, line);
     }
     fclose(f);
+    fav_invalidate();
 }
 /* The open playlist's songs as library indices (songs that are no longer in the library are skipped); plv_pi = index in the playlist file. */
 static int *plv_song, *plv_pi; static int plv_n, plv_cap;
@@ -1717,15 +1768,30 @@ static int fav_find_pl(void) {
     }
     return -1;
 }
+static void fav_rebuild_flags(void) {
+    fav_flags_dirty = 0;
+    if (g_nsongs <= 0) {
+        free(fav_flags); fav_flags = NULL; fav_flags_n = 0;
+        return;
+    }
+    if (fav_flags_n != g_nsongs) {
+        uint8_t *nf = realloc(fav_flags, (size_t)g_nsongs);
+        if (!nf) return;
+        fav_flags = nf;
+        fav_flags_n = g_nsongs;
+    }
+    memset(fav_flags, 0, (size_t)fav_flags_n);
+    int pi = fav_find_pl();
+    if (pi < 0) return;
+    for (int j = 0; j < pls[pi].n; j++) {
+        int s = browse_find_song_by_path(pls[pi].p[j]);
+        if (s >= 0 && s < fav_flags_n) fav_flags[s] = 1;
+    }
+}
 static int fav_is_song(int song) {
     if (song < 0 || song >= g_nsongs) return 0;
-    int pi = fav_find_pl();
-    if (pi < 0) return 0;
-    const char *path = g_songs[song].path;
-    for (int j = 0; j < pls[pi].n; j++) {
-        if (!strcmp(pls[pi].p[j], path)) return 1;
-    }
-    return 0;
+    if (fav_flags_dirty || fav_flags_n != g_nsongs) fav_rebuild_flags();
+    return (fav_flags && song < fav_flags_n) ? (int)fav_flags[song] : 0;
 }
 static int fav_toggle_song(int song) {
     if (song < 0 || song >= g_nsongs) return 0;
@@ -1745,12 +1811,15 @@ static int fav_toggle_song(int song) {
     for (int j = 0; j < pls[pi].n; j++) {
         if (!strcmp(pls[pi].p[j], path)) {
             pl_remove_at(pi, j);
+            if (fav_flags && song < fav_flags_n) { fav_flags[song] = 0; fav_flags_dirty = 0; }
             pl_save();
             ui_toast(TR("已取消收藏", "Removed from Favorites"));
             return 0;
         }
     }
     if (pl_add_path(pi, path) > 0) {
+        if (fav_flags && song < fav_flags_n) fav_flags[song] = 1;
+        else fav_invalidate();
         pl_save();
         ui_toast(TR("已收藏到「我喜欢的音乐」", "Added to Favorites"));
         return 1;
@@ -1895,24 +1964,40 @@ static int item_rep(const View *v, int i) {
 }
 
 static int bat_pct = -1, bat_chg; static Uint32 bat_t;
+static char bat_cap_path[300], bat_st_path[300];
+static int bat_probed = 0;
 static void bat_update(void) {
     Uint32 now = SDL_GetTicks();
     if (bat_t && now - bat_t < 20000) return;
     bat_t = now | 1;
-    bat_pct = -1;
-    glob_t g;
-    if (glob("/sys/class/power_supply/*/capacity", 0, NULL, &g) == 0) {
-        for (size_t k = 0; k < g.gl_pathc && bat_pct < 0; k++) {
-            FILE *f = fopen(g.gl_pathv[k], "r"); int v = -1;
-            if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); }
-            if (v < 0 || v > 100) continue;
-            bat_pct = v; bat_chg = 0;
-            char sp[300]; snprintf(sp, sizeof sp, "%s", g.gl_pathv[k]);
-            char *sl = strrchr(sp, '/');
-            if (sl) { snprintf(sl, sizeof sp - (size_t)(sl - sp), "/status"); f = fopen(sp, "r");
-                      if (f) { char st[24] = ""; if (fgets(st, sizeof st, f)) bat_chg = st[0] == 'C' || st[0] == 'F'; fclose(f); } }
+    if (!bat_probed) {
+        bat_probed = 1;
+        glob_t g;
+        if (glob("/sys/class/power_supply/*/capacity", 0, NULL, &g) == 0) {
+            for (size_t k = 0; k < g.gl_pathc; k++) {
+                FILE *f = fopen(g.gl_pathv[k], "r"); int v = -1;
+                if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); }
+                if (v < 0 || v > 100) continue;
+                snprintf(bat_cap_path, sizeof bat_cap_path, "%s", g.gl_pathv[k]);
+                snprintf(bat_st_path, sizeof bat_st_path, "%s", g.gl_pathv[k]);
+                char *sl = strrchr(bat_st_path, '/');
+                if (sl) snprintf(sl, sizeof bat_st_path - (size_t)(sl - bat_st_path), "/status");
+                else bat_st_path[0] = '\0';
+                break;
+            }
+            globfree(&g);
         }
-        globfree(&g);
+    }
+    bat_pct = -1;
+    if (!bat_cap_path[0]) return;
+    FILE *f = fopen(bat_cap_path, "r"); int v = -1;
+    if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); }
+    if (v >= 0 && v <= 100) {
+        bat_pct = v; bat_chg = 0;
+        if (bat_st_path[0]) {
+            f = fopen(bat_st_path, "r");
+            if (f) { char st[24] = ""; if (fgets(st, sizeof st, f)) bat_chg = st[0] == 'C' || st[0] == 'F'; fclose(f); }
+        }
     }
 }
 static int wifi_on, wifi_link, bt_on; static Uint32 radio_t;
@@ -1945,16 +2030,52 @@ static void radio_update(void) {
     wifi_on = rk_wifi || wifi_link || iface_up;
     bt_on = rk_bt || access("/sys/class/bluetooth/hci0", F_OK) == 0;
 }
-static void icon_wifi(int cx, int cy, int sz, int r, int g, int b) {      /* three arcs and a dot; (cx, cy) is the dot */
-    SDL_SetRenderDrawColor(ren, r, g, b, 255);
-    for (int k = 1; k <= 3; k++) for (int th = -45; th < 45; th += 6) {
-        float rad = (float)sz * k / 3.f, a1 = th * (float)M_PI / 180.f, a2 = (th + 6) * (float)M_PI / 180.f;
-        for (int w = 0; w < 2; w++) {
-            float rr = rad - w;
-            SDL_RenderDrawLine(ren, cx + (int)(sinf(a1) * rr), cy - (int)(cosf(a1) * rr), cx + (int)(sinf(a2) * rr), cy - (int)(cosf(a2) * rr));
+static void icon_wifi(int cx, int cy, int sz, int r, int g, int b) {      /* P3: cached AA texture replaces 90 lines + 180 trig ops/frame */
+    if (!ren || sz < 4) return;
+    int tw = sz * 2 + S(6), th = sz + S(6);
+    if (!g_wifi_tex || g_wifi_tex_sz != sz) {
+        if (g_wifi_tex) { SDL_DestroyTexture(g_wifi_tex); g_wifi_tex = NULL; }
+        uint8_t *px = calloc((size_t)tw * th, 4);
+        if (px) {
+            float ocx = tw * 0.5f, ocy = (float)(sz + S(2));
+            float dot_r = (float)(S(2) + 1);
+            for (int y = 0; y < th; y++) for (int x = 0; x < tw; x++) {
+                float dx = (x + 0.5f) - ocx, dy = ocy - (y + 0.5f);
+                float dist = sqrtf(dx * dx + dy * dy);
+                float a = 0.f;
+                if (dist <= dot_r + 0.5f) {
+                    a = fminf(1.f, fmaxf(0.f, dot_r + 0.5f - dist));
+                }
+                if (dy > 0.f && fabsf(dx) <= dy) { /* within +/-45 deg cone */
+                    for (int k = 1; k <= 3; k++) {
+                        float rad = (float)sz * k / 3.f;
+                        float ad = fabsf(dist - rad);
+                        if (ad < 1.5f) {
+                            float aa = fminf(1.f, fmaxf(0.f, 1.5f - ad));
+                            if (aa > a) a = aa;
+                        }
+                    }
+                }
+                if (a > 0.f) {
+                    uint8_t *p = px + ((size_t)y * tw + x) * 4;
+                    p[0] = p[1] = p[2] = 255; p[3] = (uint8_t)(a * 255.f + 0.5f);
+                }
+            }
+            g_wifi_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, tw, th);
+            if (g_wifi_tex) {
+                SDL_UpdateTexture(g_wifi_tex, NULL, px, tw * 4);
+                SDL_SetTextureBlendMode(g_wifi_tex, SDL_BLENDMODE_BLEND);
+                g_wifi_tex_sz = sz;
+            }
+            free(px);
         }
     }
-    circle(cx, cy, S(2) + 1, r, g, b);
+    if (g_wifi_tex) {
+        SDL_SetTextureColorMod(g_wifi_tex, (Uint8)r, (Uint8)g, (Uint8)b);
+        SDL_SetTextureAlphaMod(g_wifi_tex, 255);
+        SDL_Rect dst = { cx - tw / 2, cy - (sz + S(2)), tw, th };
+        SDL_RenderCopy(ren, g_wifi_tex, NULL, &dst);
+    }
 }
 static void icon_bt(int cx, int cy, int h, int r, int g, int b) {        /* the Bluetooth rune */
     int u = h / 2, hx = u / 2 + 1;
@@ -2114,6 +2235,13 @@ static void draw_playlists(View *v, int n);
 static void draw_footer(const char *hint);
 static void draw_footer_pills_a(const char *hint, int y_bar, int bar_h, int draw_bg, int alpha);
 static void draw_scrollbar(int x, int y, int h, float pos, int visible, int total);
+static int browse_visible_rows(void) {
+    int mini_h = mini_bar_active() ? S(38) : 0;
+    int area_h = H - S(60) - S(40) - mini_h;
+    int r = g_lrow > 0 ? area_h / g_lrow : 1;
+    return r < 1 ? 1 : r;
+}
+
 static void draw_browse(void) {
     View *v = &vs[vd];
     int n = view_n(v);
@@ -2131,7 +2259,7 @@ static void draw_browse(void) {
     glow_step();
     int mini_h = mini_bar_active() ? S(38) : 0;
     int top = S(60), area_h = H - top - S(40) - mini_h;
-    int lvis_cur = area_h / g_lrow; if (lvis_cur < 1) lvis_cur = 1;
+    int lvis_cur = browse_visible_rows();
     SDL_Rect area = { 0, top, W, area_h };
     SDL_RenderSetClipRect(ren, &area);
     if (n == 0) {
@@ -2173,7 +2301,7 @@ static void draw_browse(void) {
                 snprintf(rz[nr].l1, sizeof rz[nr].l1, "%s", l1); snprintf(rz[nr].l2, sizeof rz[nr].l2, "%s", l2);
                 nr++; continue;
             }
-            if (th_state[rep] == 2) { th_used[rep] = frame_no; SDL_Rect d = { x, y, g_T, g_T }; SDL_RenderCopy(ren, th_tex[rep], NULL, &d); }
+            if (rep >= 0 && rep < th_n && th_state[rep] == 2) { th_used[rep] = frame_no; SDL_Rect d = { x, y, g_T, g_T }; SDL_RenderCopy(ren, th_tex[rep], NULL, &d); }
             else draw_placeholder(x, y, g_T, 0);
             draw_text(F_M, l1, x, y + g_T + S(6), g_T, 0, GRAY);
             draw_text(F_S, l2, x, y + g_T + S(38), g_T, 0, DIM);
@@ -2185,7 +2313,7 @@ static void draw_browse(void) {
             int Tsi = (int)(g_T * (1.f + 0.12f * am) + 0.5f);
             draw_big_glow(cx, cy, g_T * 112 / 100, am);
             SDL_Rect d = { cx - Tsi / 2, cy - Tsi / 2, Tsi, Tsi };
-            if (th_state[rz[k].rep] == 2) { th_used[rz[k].rep] = frame_no; SDL_RenderCopy(ren, th_tex[rz[k].rep], NULL, &d); }
+            if (rz[k].rep >= 0 && rz[k].rep < th_n && th_state[rz[k].rep] == 2) { th_used[rz[k].rep] = frame_no; SDL_RenderCopy(ren, th_tex[rz[k].rep], NULL, &d); }
             else draw_placeholder(d.x, d.y, Tsi, 0);
             if (rz[k].sel) draw_text_marquee(F_M, rz[k].l1, rz[k].x, rz[k].y + g_T + S(6), g_T, WHITE);
             else draw_text(F_M, rz[k].l1, rz[k].x, rz[k].y + g_T + S(6), g_T, 0, GRAY);
@@ -2572,7 +2700,7 @@ static void draw_now_dim(int song) {
 static void draw_now(void) {
     int song = sn.valid ? sn.song : pending_song;
     update_now_art(song);
-    lyrics_sync_for_song(song);
+    if (g_lrc_view || platform_is_dim_mode()) lyrics_sync_for_song(song);
     if (platform_is_dim_mode()) {
         draw_now_dim(song);
         return;
@@ -2837,60 +2965,70 @@ static void draw_footer_pills_a(const char *hint, int y_bar, int bar_h, int draw
     }
     if (!hint || !hint[0]) return;
 
-    struct { char key[40]; char desc[64]; int kw, dw, has_key; } segs[12];
-    int nseg = 0, total_w = 0;
+    typedef struct { char key[40]; char desc[64]; int kw, dw, has_key; } PillSeg;
+    static PillSeg cached_segs[12];
+    static int cached_nseg = 0, cached_total_w = 0, cached_w = -1;
+    static uint32_t cached_hash = 0;
     const int gap_kd = S(6), gap_seg = S(16);
-    const char *p = hint;
-    while (*p && nseg < 12) {
-        while (*p == ' ') p++;
-        if (!*p) break;
-        const char *sep = strstr(p, "  ");
-        size_t slen = sep ? (size_t)(sep - p) : strlen(p);
-        char raw[104];
-        if (slen >= sizeof(raw)) slen = sizeof(raw) - 1;
-        memcpy(raw, p, slen);
-        raw[slen] = '\0';
-        while (slen > 0 && raw[slen - 1] == ' ') raw[--slen] = '\0';
+    uint32_t h_key = fnv1a_str(hint) ^ (uint32_t)(W * 131);
+    if (h_key != cached_hash || cached_w != W) {
+        cached_hash = h_key;
+        cached_w = W;
+        cached_nseg = 0;
+        cached_total_w = 0;
+        const char *p = hint;
+        while (*p && cached_nseg < 12) {
+            while (*p == ' ') p++;
+            if (!*p) break;
+            const char *sep = strstr(p, "  ");
+            size_t slen = sep ? (size_t)(sep - p) : strlen(p);
+            char raw[104];
+            if (slen >= sizeof(raw)) slen = sizeof(raw) - 1;
+            memcpy(raw, p, slen);
+            raw[slen] = '\0';
+            while (slen > 0 && raw[slen - 1] == ' ') raw[--slen] = '\0';
 
-        char *sp = strchr(raw, ' ');
-        if (sp && raw[0] != '(') {
-            /* Keep compound keys like "B / 左" or "左右 / A" together inside one key pill */
-            char *next = sp;
-            while (*next == ' ') next++;
-            if (next[0] == '/' && (next[1] == ' ' || next[1] == '\0')) {
-                char *after = next + 1;
-                while (*after == ' ') after++;
-                char *sp2 = strchr(after, ' ');
-                if (sp2) sp = sp2;
+            char *sp = strchr(raw, ' ');
+            if (sp && raw[0] != '(') {
+                char *next = sp;
+                while (*next == ' ') next++;
+                if (next[0] == '/' && (next[1] == ' ' || next[1] == '\0')) {
+                    char *after = next + 1;
+                    while (*after == ' ') after++;
+                    char *sp2 = strchr(after, ' ');
+                    if (sp2) sp = sp2;
+                }
+                *sp = '\0';
+                const char *desc = sp + 1;
+                while (*desc == ' ') desc++;
+                snprintf(cached_segs[cached_nseg].key, sizeof(cached_segs[0].key), "%s", raw);
+                snprintf(cached_segs[cached_nseg].desc, sizeof(cached_segs[0].desc), "%s", desc);
+                cached_segs[cached_nseg].has_key = 1;
+                int kw = chain_width(F_S, cached_segs[cached_nseg].key) + S(14);
+                if (kw < S(26)) kw = S(26);
+                int dw = desc[0] ? chain_width(F_S, desc) : 0;
+                cached_segs[cached_nseg].kw = kw;
+                cached_segs[cached_nseg].dw = dw;
+                int sw = kw + (dw > 0 ? gap_kd + dw : 0);
+                if (cached_total_w + (cached_nseg ? gap_seg : 0) + sw > W - S(28)) break;
+                cached_total_w += (cached_nseg ? gap_seg : 0) + sw;
+                cached_nseg++;
+            } else {
+                cached_segs[cached_nseg].key[0] = '\0';
+                snprintf(cached_segs[cached_nseg].desc, sizeof(cached_segs[0].desc), "%s", raw);
+                cached_segs[cached_nseg].has_key = 0;
+                cached_segs[cached_nseg].kw = 0;
+                cached_segs[cached_nseg].dw = chain_width(F_S, raw);
+                if (cached_total_w + (cached_nseg ? gap_seg : 0) + cached_segs[cached_nseg].dw > W - S(28)) break;
+                cached_total_w += (cached_nseg ? gap_seg : 0) + cached_segs[cached_nseg].dw;
+                cached_nseg++;
             }
-            *sp = '\0';
-            const char *desc = sp + 1;
-            while (*desc == ' ') desc++;
-            snprintf(segs[nseg].key, sizeof(segs[0].key), "%s", raw);
-            snprintf(segs[nseg].desc, sizeof(segs[0].desc), "%s", desc);
-            segs[nseg].has_key = 1;
-            int kw = chain_width(F_S, segs[nseg].key) + S(14);
-            if (kw < S(26)) kw = S(26);
-            int dw = desc[0] ? chain_width(F_S, desc) : 0;
-            segs[nseg].kw = kw;
-            segs[nseg].dw = dw;
-            int sw = kw + (dw > 0 ? gap_kd + dw : 0);
-            if (total_w + (nseg ? gap_seg : 0) + sw > W - S(28)) break;
-            total_w += (nseg ? gap_seg : 0) + sw;
-            nseg++;
-        } else {
-            segs[nseg].key[0] = '\0';
-            snprintf(segs[nseg].desc, sizeof(segs[0].desc), "%s", raw);
-            segs[nseg].has_key = 0;
-            segs[nseg].kw = 0;
-            segs[nseg].dw = chain_width(F_S, raw);
-            if (total_w + (nseg ? gap_seg : 0) + segs[nseg].dw > W - S(28)) break;
-            total_w += (nseg ? gap_seg : 0) + segs[nseg].dw;
-            nseg++;
+            if (!sep) break;
+            p = sep + 2;
         }
-        if (!sep) break;
-        p = sep + 2;
     }
+    const PillSeg *segs = cached_segs;
+    int nseg = cached_nseg, total_w = cached_total_w;
 
     int fh = fonts[F_S] ? TTF_FontHeight(fonts[F_S]) : S(24);
     int ph = fh + S(4);
@@ -4073,8 +4211,19 @@ static void wake(void) {
     g_now_active_ms = SDL_GetTicks();
     dirty = 1;
 }
+static void close_all_modals_safe(void) {
+    if (theme_open) {
+        theme_cur = theme_orig;
+        theme_open = 0;
+    }
+    menu_open = 0;
+    sub_open = 0;
+    controls_open = 0;
+    pick_open = 0;
+    queue_open = 0;
+}
 static void screen_off_enter(void) {
-    menu_open = 0; sub_open = 0; controls_open = 0;
+    close_all_modals_safe();
     platform_screen_off(ren);
 }
 
@@ -4471,6 +4620,7 @@ static void rescan_library(void) {
     loader_quiesce();
     lib_scan(music_root, "cache/library2.tsv", scan_cb);
     browse_free(); browse_build();
+    fav_invalidate();
     thumbs_realloc();
     engine_resize();
     vd = 0; pending_song = -1; scr = SCR_GRID; usb_dirty = 0;
@@ -4966,8 +5116,7 @@ static void play_album(int a, int startpos) { play_album_seek(a, startpos, 0.0);
 /* Resume what was playing when the Brick was switched off (Y on the browse screens, before playing anything else). */
 static void resume_playback(void) {
     if (g_nsongs <= 0) return;
-    int song = -1;
-    for (int i = 0; i < g_nsongs; i++) if (!strcmp(g_songs[i].path, rs_path)) { song = i; break; }
+    int song = browse_find_song_by_path(rs_path);
     rs_valid = 0;
     if (song < 0) return;
     engine_set_modes(rs_shuffle, rs_repeat);
@@ -4987,6 +5136,21 @@ static void resume_playback(void) {
                 }
             }
         }
+    }
+    if (rs_kind == 5) {
+        int *dir_songs = NULL;
+        int dn = browse_collect_dir_songs(music_root, rs_folder_dir, &dir_songs);
+        if (dn > 0 && dir_songs) {
+            int p = 0;
+            for (int j = 0; j < dn; j++) if (dir_songs[j] == song) { p = j; break; }
+            engine_start_queue_seek(dir_songs, dn, p, rs_pos);
+            free(dir_songs);
+            q_kind = 5;
+            snprintf(q_folder_dir, sizeof(q_folder_dir), "%s", rs_folder_dir);
+            scr = SCR_NOW;
+            return;
+        }
+        free(dir_songs);
     }
     if (rs_kind == 2) {
         for (int a = 0; a < g_nalbums; a++) for (int t = 0; t < g_albums[a].n; t++)
@@ -5099,9 +5263,10 @@ static void browse_press(int bt) {
     if (v->kind == VK_DOWNLOAD) { dl_press(bt); return; }
     if (v->kind == VK_PLAYLISTS) { pl_press(bt); return; }
     if (n <= 0 && bt != BT_B && bt != BT_L1 && bt != BT_R1) return;
+    int lvis_cur = browse_visible_rows();
     switch (bt) {
-    case BT_LEFT:  if (grid) { if (v->sel > 0) v->sel--; } else { loader_clear_thumbs(); v->sel -= g_lvis; if (v->sel < 0) v->sel = 0; } break;
-    case BT_RIGHT: if (grid) { if (v->sel < n - 1) v->sel++; } else { loader_clear_thumbs(); v->sel += g_lvis; if (v->sel >= n) v->sel = n - 1; } break;
+    case BT_LEFT:  if (grid) { if (v->sel > 0) v->sel--; } else { loader_clear_thumbs(); v->sel -= lvis_cur; if (v->sel < 0) v->sel = 0; } break;
+    case BT_RIGHT: if (grid) { if (v->sel < n - 1) v->sel++; } else { loader_clear_thumbs(); v->sel += lvis_cur; if (v->sel >= n) v->sel = n - 1; } break;
     case BT_UP:    if (grid) { if (v->sel >= g_cols) v->sel -= g_cols; } else if (v->sel > 0) v->sel--; break;
     case BT_DOWN:  if (grid) v->sel = v->sel + g_cols < n ? v->sel + g_cols : n - 1;
                    else if (v->sel < n - 1) v->sel++;
@@ -5109,7 +5274,7 @@ static void browse_press(int bt) {
     case BT_L1: case BT_R1: {
         int d = bt == BT_R1 ? 1 : -1;
         if (vd == 0) switch_tab(d);
-        else { loader_clear_thumbs(); v->sel += d * (grid ? g_cols * g_vis : g_lvis); if (v->sel < 0) v->sel = 0; if (v->sel >= n) v->sel = n - 1; }
+        else { loader_clear_thumbs(); v->sel += d * (grid ? g_cols * g_vis : lvis_cur); if (v->sel < 0) v->sel = 0; if (v->sel >= n) v->sel = n - 1; }
         break; }
     case BT_L2: loader_clear_thumbs(); browse_jump_letter(v, n, -1); break;
     case BT_R2: loader_clear_thumbs(); browse_jump_letter(v, n, 1); break;
@@ -5146,7 +5311,7 @@ static void browse_press(int bt) {
                         pending_song = tgt;
                         engine_start_queue(dir_songs, dn, start_i);
                         free(dir_songs);
-                        q_kind = 5; rs_valid = 0; scr = SCR_NOW;
+                        q_kind = 5; snprintf(q_folder_dir, sizeof(q_folder_dir), "%s", g_dir_stack[vd]); rs_valid = 0; scr = SCR_NOW;
                     }
                 }
             }
@@ -5167,7 +5332,7 @@ static void browse_press(int bt) {
             if (dn > 0 && dir_songs) {
                 pending_song = engine_shuffle_queue(dir_songs, dn);
                 free(dir_songs);
-                q_kind = 5; rs_valid = 0; scr = SCR_NOW;
+                q_kind = 5; snprintf(q_folder_dir, sizeof(q_folder_dir), "%s", g_dir_stack[vd]); rs_valid = 0; scr = SCR_NOW;
             }
         } else if (g_nsongs > 0) {
             pending_song = engine_shuffle_queue(NULL, 0);
@@ -5464,9 +5629,10 @@ static void resume_save(void) {
     FILE *f = fopen("resume.cfg.tmp", "w");
     if (!f) return;
     double pos = sn.dur > 0 && sn.elapsed > sn.dur - 3.0 ? 0.0 : sn.elapsed;      /* nearly finished: start that song over */
-    fprintf(f, "kind=%d\nshuffle=%d\nrepeat=%d\npos=%.1f\npath=%s\nplaylist=%s\n",
+    fprintf(f, "kind=%d\nshuffle=%d\nrepeat=%d\npos=%.1f\npath=%s\nplaylist=%s\nfolder=%s\n",
             q_kind ? q_kind : 1, sn.shuffle, sn.repeat, pos, g_songs[sn.song].path,
-            (q_kind == 4) ? q_pl_name : "");
+            (q_kind == 4) ? q_pl_name : "",
+            (q_kind == 5) ? q_folder_dir : "");
     fclose(f);
     rename("resume.cfg.tmp", "resume.cfg");
 }
@@ -5475,6 +5641,7 @@ static void resume_load(void) {
     if (!f) return;
     char line[600]; int got = 0;
     rs_pl_name[0] = '\0';
+    rs_folder_dir[0] = '\0';
     while (fgets(line, sizeof line, f)) {
         line[strcspn(line, "\r\n")] = 0;
         if (!strncmp(line, "kind=", 5)) rs_kind = atoi(line + 5);
@@ -5482,6 +5649,7 @@ static void resume_load(void) {
         else if (!strncmp(line, "repeat=", 7)) rs_repeat = atoi(line + 7);
         else if (!strncmp(line, "pos=", 4)) rs_pos = atof(line + 4);
         else if (!strncmp(line, "playlist=", 9)) snprintf(rs_pl_name, sizeof rs_pl_name, "%s", line + 9);
+        else if (!strncmp(line, "folder=", 7)) snprintf(rs_folder_dir, sizeof rs_folder_dir, "%s", line + 7);
         else if (!strncmp(line, "path=", 5)) { snprintf(rs_path, sizeof rs_path, "%s", line + 5); got = 1; }
     }
     fclose(f);
@@ -5510,7 +5678,10 @@ static void on_crash_sig(int sig) {
 }
 
 static void scan_cb(int n) {
-    if (n % 20) return;
+    static Uint32 last_ms = 0;
+    Uint32 now = SDL_GetTicks();
+    if (last_ms && now - last_ms < 120u) return;
+    last_ms = now | 1;
     SDL_PumpEvents();
     SDL_SetRenderDrawColor(ren, 18, 18, 22, 255); SDL_RenderClear(ren);
     char b[64]; snprintf(b, sizeof b, TR("正在扫描曲库... %d", "Scanning library... %d"), n);
@@ -5633,6 +5804,21 @@ static void cleanup(void) {
     engine_shutdown();
     if (loader_thr) pthread_join(loader_thr, NULL);
     gfx_shutdown();
+    free(th_tex); th_tex = NULL;
+    free(th_state); th_state = NULL;
+    free(th_used); th_used = NULL;
+    free(th_col); th_col = NULL;
+    th_n = 0;
+    free(fav_flags); fav_flags = NULL; fav_flags_n = 0;
+    free(plv_song); plv_song = NULL;
+    free(plv_pi); plv_pi = NULL; plv_n = 0; plv_cap = 0;
+    for (int i = 0; i < npl; i++) {
+        for (int j = 0; j < pls[i].n; j++) free(pls[i].p[j]);
+        free(pls[i].p);
+    }
+    free(pls); pls = NULL; npl = 0; plcap = 0;
+    browse_free();
+    free(g_songs); g_songs = NULL; g_nsongs = 0;
     TTF_Quit(); SDL_Quit();
     unlink(PID_PATH); unlink(CTL_PATH); unlink(UI_PATH);
 }
@@ -5738,18 +5924,24 @@ int main(int argc, char **argv) {
     Uint32 last_draw = 0;
     while (!want_quit) {
         int scr_off = platform_is_screen_off();
+        Uint32 loop_now = SDL_GetTicks();
+        int mq_wait = 1000;
+        if (g_marquee_next_ms && !platform_is_dim_mode()) {
+            int32_t d = (int32_t)(g_marquee_next_ms - loop_now);
+            mq_wait = d <= 0 ? 1 : (d < 1000 ? (int)d : 1000);
+        }
         int sleep_fading = (g_sleep_mode >= SLEEP_15M && g_sleep_mode <= SLEEP_60M &&
-                            g_sleep_end_ms != 0 && (int32_t)(g_sleep_end_ms - SDL_GetTicks()) <= 16000);
+                            g_sleep_end_ms != 0 && (int32_t)(g_sleep_end_ms - loop_now) <= 16000);
         int to = bg ? (sleep_fading ? 100 : 2000)
                : scr_off ? ((platform_keep_awake_get() || sleep_fading) ? 60 : 250)
                : (any_held() || anim || sel_down || g_seek_pending || g_clean_animating) ? 16
                : (inflight > 0 || jq_n > 0) ? 20
-               : (g_marquee_active && !platform_is_dim_mode()) ? 33
                : (g_usb_launching || g_tag_saving || sleep_fading) ? 100
                : (on_dl() && dl_busy()) ? 200
                : (scr == SCR_NOW && !sn.paused) ? ((vis_mode && !platform_is_dim_mode()) ? vis_ms / 2 : (g_lrc_view ? 150 : 250))
                : (mini_bar_active() && !sn.paused) ? 250
                : (platform_keep_awake_get() ? 80 : 1000);
+        if (!bg && !scr_off && g_marquee_next_ms && !platform_is_dim_mode() && mq_wait < to) to = mq_wait;
         SDL_Event e;
         int got = SDL_WaitEventTimeout(&e, to);
         while (got) { process_event(&e); got = SDL_PollEvent(&e); }
@@ -5764,7 +5956,7 @@ int main(int argc, char **argv) {
             } else if (pkev == PWRKEY_LONG_PRESS) {
                 if (platform_is_screen_off()) wake();
                 if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
-                menu_open = 0;
+                close_all_modals_safe();
                 g_poweroff_sel = 0;
                 g_poweroff_modal = 1;
                 dirty = 1;
@@ -5920,14 +6112,14 @@ int main(int argc, char **argv) {
               last_now_sec = -1;
               last_lrc_idx = -2;
           } }
-        if (g_marquee_active && !platform_is_screen_off() && !platform_is_dim_mode() && now - last_draw >= 33u) dirty = 1;
+        if (g_marquee_next_ms && !platform_is_screen_off() && !platform_is_dim_mode() && (int32_t)(now - g_marquee_next_ms) >= 0) dirty = 1;
         if (dl_new_files) { dl_new_files = 0; usb_dirty = 1; }
         if (toast_msg[0] && now - toast_t > 2600) { toast_msg[0] = 0; dirty = 1; }
         if (g_jump_char[0] && now - g_jump_t > 1100) { g_jump_char[0] = '\0'; dirty = 1; }
         if (on_dl() && now - last_draw >= 250 && (dl_busy() || dl_flash[0])) dirty = 1;
         if (!platform_is_screen_off() && dirty && ren) {
             frame_no++;
-            g_marquee_active = 0;
+            g_marquee_next_ms = 0;
             if (scr == SCR_GRID) draw_browse();
             else if (scr == SCR_SEARCH) draw_search();
             else if (scr == SCR_EQ) draw_eq();

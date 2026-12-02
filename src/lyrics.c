@@ -100,8 +100,8 @@ static int parse_lrc_text(const char *raw_text, const char *source, Lyrics *out)
     int synced_count = 0;
     double offset_sec = 0.0;
 
-    char *plain_lines[LRC_MAX_LINES];
-    int nplain = 0;
+    char **plain_lines = NULL;
+    int nplain = 0, plain_cap = 0;
 
     const char *p = raw_text;
     while (*p) {
@@ -145,9 +145,18 @@ static int parse_lrc_text(const char *raw_text, const char *source, Lyrics *out)
         if (nts > 0) {
             synced_count += nts;
             char body[1024];
-            snprintf(body, sizeof(body), "%s", q);
+            /* Copy body while stripping enhanced-LRC inline <mm:ss.xx> tags */
+            size_t bi = 0;
+            for (const char *s = q; *s && bi + 1 < sizeof(body); ) {
+                if (*s == '<' && isdigit((unsigned char)s[1])) {
+                    const char *gt = strchr(s + 1, '>');
+                    if (gt && (gt - s) <= 14) { s = gt + 1; continue; }
+                }
+                body[bi++] = *s++;
+            }
+            body[bi] = '\0';
             trim_ws(body);
-            if (!body[0]) continue;
+            /* Preserve empty timestamp lines as instrumental interlude clear markers */
             for (int i = 0; i < nts && nraw < LRC_MAX_LINES; i++) {
                 if (nraw == cap) {
                     int ncap = cap ? cap * 2 : 128;
@@ -167,6 +176,13 @@ static int parse_lrc_text(const char *raw_text, const char *source, Lyrics *out)
                 continue;
             }
             if (nplain < LRC_MAX_LINES) {
+                if (nplain == plain_cap) {
+                    int ncap = plain_cap ? plain_cap * 2 : 128;
+                    char **np = realloc(plain_lines, (size_t)ncap * sizeof(char *));
+                    if (!np) continue;
+                    plain_lines = np;
+                    plain_cap = ncap;
+                }
                 char *dup = strdup(line);
                 if (dup) plain_lines[nplain++] = dup;
             }
@@ -175,6 +191,7 @@ static int parse_lrc_text(const char *raw_text, const char *source, Lyrics *out)
 
     if (synced_count > 0 && nraw > 0) {
         for (int i = 0; i < nplain; i++) free(plain_lines[i]);
+        free(plain_lines);
         for (int i = 0; i < nraw; i++) {
             raw[i].time_sec -= offset_sec;
             if (raw[i].time_sec < 0.0) raw[i].time_sec = 0.0;
@@ -191,6 +208,7 @@ static int parse_lrc_text(const char *raw_text, const char *source, Lyrics *out)
         int out_n = 0;
         for (int i = 0; i < nraw; i++) {
             if (out_n > 0 && !out->lines[out_n - 1].trans &&
+                out->lines[out_n - 1].text[0] && raw[i].text[0] &&
                 fabs(raw[i].time_sec - out->lines[out_n - 1].time_sec) < 0.06 &&
                 strcmp(raw[i].text, out->lines[out_n - 1].text) != 0) {
                 /* Bilingual line sharing identical timestamp */
@@ -216,6 +234,7 @@ static int parse_lrc_text(const char *raw_text, const char *source, Lyrics *out)
         out->lines = calloc((size_t)nplain, sizeof(LyricLine));
         if (!out->lines) {
             for (int i = 0; i < nplain; i++) free(plain_lines[i]);
+            free(plain_lines);
             return -1;
         }
         for (int i = 0; i < nplain; i++) {
@@ -223,13 +242,53 @@ static int parse_lrc_text(const char *raw_text, const char *source, Lyrics *out)
             out->lines[i].text = plain_lines[i];
             out->lines[i].trans = NULL;
         }
+        free(plain_lines);
         out->count = nplain;
         out->synced = 0;
         snprintf(out->source, sizeof(out->source), "%s", source ? source : "TAG");
         return 0;
     }
 
+    free(plain_lines);
     return -1;
+}
+
+static char *utf16_to_utf8(const unsigned char *raw, size_t len, int be) {
+    /* Worst-case 3 UTF-8 bytes per UTF-16 code unit + NUL */
+    size_t cap = (len / 2) * 3 + 4;
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    size_t oi = 0;
+    for (size_t i = 2; i + 1 < len; i += 2) {
+        unsigned int u = be ? (((unsigned int)raw[i] << 8) | raw[i + 1])
+                            : (((unsigned int)raw[i + 1] << 8) | raw[i]);
+        if (u >= 0xD800 && u <= 0xDBFF && i + 3 < len) {
+            unsigned int u2 = be ? (((unsigned int)raw[i + 2] << 8) | raw[i + 3])
+                                 : (((unsigned int)raw[i + 3] << 8) | raw[i + 2]);
+            if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                u = 0x10000u + (((u - 0xD800u) << 10) | (u2 - 0xDC00u));
+                i += 2;
+            }
+        }
+        if (oi + 5 >= cap) break;
+        if (u < 0x80) {
+            out[oi++] = (char)u;
+        } else if (u < 0x800) {
+            out[oi++] = (char)(0xC0 | (u >> 6));
+            out[oi++] = (char)(0x80 | (u & 0x3F));
+        } else if (u < 0x10000) {
+            out[oi++] = (char)(0xE0 | (u >> 12));
+            out[oi++] = (char)(0x80 | ((u >> 6) & 0x3F));
+            out[oi++] = (char)(0x80 | (u & 0x3F));
+        } else {
+            out[oi++] = (char)(0xF0 | (u >> 18));
+            out[oi++] = (char)(0x80 | ((u >> 12) & 0x3F));
+            out[oi++] = (char)(0x80 | ((u >> 6) & 0x3F));
+            out[oi++] = (char)(0x80 | (u & 0x3F));
+        }
+    }
+    out[oi] = '\0';
+    return out;
 }
 
 static char *read_text_file(const char *path) {
@@ -244,6 +303,13 @@ static char *read_text_file(const char *path) {
     size_t nr = fread(buf, 1, (size_t)sz, f);
     fclose(f);
     buf[nr] = '\0';
+    if (nr >= 2 && (((unsigned char)buf[0] == 0xFF && (unsigned char)buf[1] == 0xFE) ||
+                    ((unsigned char)buf[0] == 0xFE && (unsigned char)buf[1] == 0xFF))) {
+        int be = ((unsigned char)buf[0] == 0xFE);
+        char *conv = utf16_to_utf8((const unsigned char *)buf, nr, be);
+        free(buf);
+        return conv;
+    }
     return buf;
 }
 
