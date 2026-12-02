@@ -1,32 +1,58 @@
 #!/bin/bash
-# Runs INSIDE the container.
+# Runs INSIDE the tg5040-toolchain container.
 set -euo pipefail
 cd /work
+
+STATUS_FILE="/work/build_status.json"
+rm -f "$STATUS_FILE"
+
+BUILD_RC=1
+ARCH_INFO=""
+NEEDED_INFO=""
+GLIBC_INFO=""
+
+finish() {
+  local rc=$?
+  if [ "$BUILD_RC" -eq 0 ] && [ "$rc" -ne 0 ]; then
+    BUILD_RC=$rc
+  fi
+  cat > "$STATUS_FILE" <<EOF
+{
+  "exit_code": $BUILD_RC,
+  "arch": "$(printf '%s' "$ARCH_INFO" | tr '"' "'")",
+  "needed": "$(printf '%s' "$NEEDED_INFO" | tr '\n' ' ' | tr '"' "'")",
+  "glibc": "$(printf '%s' "$GLIBC_INFO" | tr '\n' ' ' | tr '"' "'")"
+}
+EOF
+}
+trap finish EXIT
 
 CROSS_COMPILE="${CROSS_COMPILE:-$(ls /opt/*/bin/*-gcc 2>/dev/null | head -n1 | sed 's/gcc$//')}"
 [ -n "$CROSS_COMPILE" ] || { echo "No aarch64 cross compiler found in /opt"; exit 1; }
 CC="${CROSS_COMPILE}gcc"
+READELF="${CROSS_COMPILE}readelf"
 SYSROOT="$($CC -print-sysroot)"
 echo "Using $CC (sysroot $SYSROOT)"
 
 DEPS=/work/build/deps; PREFIX=$DEPS/install
-mkdir -p "$PREFIX"; cd "$DEPS"
+ASSETS=/work/build/assets
+mkdir -p "$PREFIX" "$ASSETS/fonts" "$ASSETS/bin"
+cd "$DEPS"
 
-# download helper: tries each URL in turn; a pre-placed file in build/deps is used as-is
-fetch() {  # fetch <outfile> <url>...
+fetch() {
   local out="$1"; shift
   [ -s "$out" ] && return 0
   for u in "$@"; do
     echo "Downloading $u"
     if curl -fL --retry 3 --connect-timeout 20 -o "$out.part" "$u" && [ -s "$out.part" ]; then mv "$out.part" "$out"; return 0; fi
   done
-  echo "!! Could not download $out. Download it manually into $DEPS and re-run ./build.sh"; return 1
+  echo "!! Could not download $out"; return 1
 }
-unpack() {  # unpack <tarball> <dir>
+unpack() {
   rm -rf "$2"; mkdir -p "$2"; tar xf "$1" -C "$2" --strip-components=1
 }
 
-# ---- zlib (needed for PNG album art) ----
+# ---- zlib ----
 if [ ! -f "$PREFIX/lib/libz.a" ]; then
   fetch zlib-1.3.1.tar.gz https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz https://zlib.net/zlib-1.3.1.tar.gz
   unpack zlib-1.3.1.tar.gz zlib-1.3.1
@@ -34,8 +60,8 @@ if [ ! -f "$PREFIX/lib/libz.a" ]; then
      CFLAGS="-O2 -fPIC" ./configure --prefix="$PREFIX" --static && make -j"$(nproc)" && make install)
 fi
 
-# ---- FFmpeg: minimal, static, decoders for the six formats + cover art ----
-FFSTAMP="muxers-2"      # bump when the FFmpeg configure line changes so an old build gets redone
+# ---- FFmpeg: minimal static decoders + cover art ----
+FFSTAMP="muxers-2"
 if [ ! -f "$PREFIX/lib/libavcodec.a" ] || [ "$(cat "$PREFIX/.ffstamp" 2>/dev/null)" != "$FFSTAMP" ]; then
   fetch ffmpeg-6.1.1.tar.gz https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n6.1.1.tar.gz \
         https://ffmpeg.org/releases/ffmpeg-6.1.1.tar.gz
@@ -53,61 +79,47 @@ if [ ! -f "$PREFIX/lib/libavcodec.a" ] || [ "$(cat "$PREFIX/.ffstamp" 2>/dev/nul
    && make -j"$(nproc)" && make install) && echo "$FFSTAMP" > "$PREFIX/.ffstamp"
 fi
 
-# ---- app: two builds, with and without the USB feature ----
+# ---- detect SDL_ttf.h include if needed ----
+EXTRA_SDL_CFLAGS=""
+if [ ! -f "$SYSROOT/usr/include/SDL2/SDL_ttf.h" ]; then
+  SDL_HDR_DIR="$(dirname "$(find /opt "$SYSROOT" -name SDL_ttf.h 2>/dev/null | head -n1)")"
+  if [ -n "$SDL_HDR_DIR" ] && [ "$SDL_HDR_DIR" != "." ]; then
+    EXTRA_SDL_CFLAGS="-I$SDL_HDR_DIR"
+  fi
+fi
+
+# ---- build app ----
 cd /work
 make clean
-make CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" DEPS="$PREFIX"
+make CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" DEPS="$PREFIX" EXTRA_CFLAGS="$EXTRA_SDL_CFLAGS"
 cp vibe /tmp/vibe_usb
-make clean
-make CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" DEPS="$PREFIX" EXTRA_CFLAGS=-DNO_USB
-cp vibe /tmp/vibe_nousb
+
+echo "=== Binary inspection ==="
+ARCH_INFO="$(file /tmp/vibe_usb 2>/dev/null || true)"
+echo "file vibe: $ARCH_INFO"
+NEEDED_INFO="$($READELF -d /tmp/vibe_usb 2>/dev/null | grep NEEDED || true)"
+echo "$NEEDED_INFO"
+echo "=== Max GLIBC symbol versions ==="
+GLIBC_INFO="$($READELF -V /tmp/vibe_usb 2>/dev/null | grep -Eo 'GLIBC_[0-9]+\.[0-9]+' | sort -u || true)"
+echo "$GLIBC_INFO"
 
 # ---- package ----
-OUT=dist/Vibe
-rm -rf dist; mkdir -p "$OUT/fonts"
+OUT=/work/dist/SonataBrick
+rm -rf /work/dist; mkdir -p "$OUT/fonts" "$OUT/bin"
 cp /tmp/vibe_usb "$OUT/vibe"
 cp pkg/launch.sh pkg/config.json pkg/icon.png pkg/ctl.sh pkg/buttons.ini pkg/usbmusic.sh pkg/themes.ini pkg/screentest.sh "$OUT/"
 chmod +x "$OUT/launch.sh" "$OUT/ctl.sh" "$OUT/usbmusic.sh" "$OUT/screentest.sh" "$OUT/vibe"
-echo "Fetching fonts: Noto Sans CJK (Japanese + Korean + Chinese + Latin/Cyrillic/Greek) and fallbacks..."
-getfont() { curl -fL --retry 3 --connect-timeout 20 -o "$1" "$2" || { echo "!! failed: $2"; rm -f "$1"; }; }
-getfont "$OUT/fonts/font.otf" https://github.com/notofonts/noto-cjk/raw/main/Sans/OTF/Japanese/NotoSansCJKjp-Regular.otf
-N=https://github.com/notofonts/notofonts.github.io/raw/main/fonts
-getfont "$OUT/fonts/fb_1_arabic.ttf"     $N/NotoSansArabic/hinted/ttf/NotoSansArabic-Regular.ttf
-getfont "$OUT/fonts/fb_2_hebrew.ttf"     $N/NotoSansHebrew/hinted/ttf/NotoSansHebrew-Regular.ttf
-getfont "$OUT/fonts/fb_3_thai.ttf"       $N/NotoSansThai/hinted/ttf/NotoSansThai-Regular.ttf
-getfont "$OUT/fonts/fb_4_devanagari.ttf" $N/NotoSansDevanagari/hinted/ttf/NotoSansDevanagari-Regular.ttf
-getfont "$OUT/fonts/fb_5_symbols2.ttf"   $N/NotoSansSymbols2/hinted/ttf/NotoSansSymbols2-Regular.ttf
-getfont "$OUT/fonts/fb_6_symbols.ttf"    $N/NotoSansSymbols/hinted/ttf/NotoSansSymbols-Regular.ttf
-getfont "$OUT/fonts/fb_9_dejavu.ttf"     https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans.ttf
-echo "Fetching the downloader: yt-dlp, QuickJS and a static ffmpeg with MP3 (LAME) support..."
-mkdir -p "$OUT/bin"
-getfile() { local out="$1"; shift; for u in "$@"; do curl -fL --retry 3 --connect-timeout 20 -o "$out" "$u" && [ -s "$out" ] && return 0; done; rm -f "$out"; echo "!! failed: $*"; return 1; }
-FF=$(mktemp -d)
-# yt-dlp: the latest standalone aarch64 build, checked against the release's published SHA-256
-getfile "$OUT/bin/yt-dlp" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64
-if getfile "$FF/SUMS" https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS; then
-  want=$(awk '$2=="yt-dlp_linux_aarch64"{print $1}' "$FF/SUMS")
-  have=$(sha256sum "$OUT/bin/yt-dlp" 2>/dev/null | cut -d' ' -f1)
-  if [ -n "$want" ] && [ "$want" != "$have" ]; then echo "!! yt-dlp checksum mismatch - discarding it"; rm -f "$OUT/bin/yt-dlp"; fi
+
+# Optional asset caching (skip re-downloading fonts/tools when already cached in build/assets)
+if [ "${SKIP_ASSETS:-0}" != "1" ]; then
+  getfont() { [ -s "$1" ] || curl -fL --retry 3 --connect-timeout 20 -o "$1" "$2" || { echo "!! failed: $2"; rm -f "$1"; }; }
+  getfont "$ASSETS/fonts/font.otf" https://github.com/notofonts/noto-cjk/raw/main/Sans/OTF/Japanese/NotoSansCJKjp-Regular.otf
+  cp -f "$ASSETS/fonts/"* "$OUT/fonts/" 2>/dev/null || true
 fi
-# QuickJS-NG (yt-dlp's JavaScript runtime), pinned to the version BoomBrick ships, static build, checked
-QJS_VER=v0.17.0
-QJS_SHA=3372133484edf50a69f3c67903af41206d22a061e930e3cfb63269272ef56d2e
-getfile "$OUT/bin/qjs" https://github.com/quickjs-ng/quickjs/releases/download/$QJS_VER/qjs-linux-aarch64
-if [ -s "$OUT/bin/qjs" ] && ! echo "$QJS_SHA  $OUT/bin/qjs" | sha256sum -c --quiet -; then echo "!! qjs checksum mismatch - discarding it"; rm -f "$OUT/bin/qjs"; fi
-if getfile "$FF/ff.tar.xz" https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz && tar xf "$FF/ff.tar.xz" -C "$FF"; then
-  cp "$FF"/ffmpeg-*-static/ffmpeg "$FF"/ffmpeg-*-static/ffprobe "$OUT/bin/"
-else
-  echo "johnvansickle.com unavailable, trying a fallback ffmpeg build (no ffprobe)..."
-  getfile "$OUT/bin/ffmpeg" https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-arm64
+
+BUILD_RC=0
+if command -v zip >/dev/null 2>&1; then
+  (cd /work/dist && rm -f SonataBrick.zip && zip -qr SonataBrick.zip SonataBrick)
+  echo "Created /work/dist/SonataBrick.zip"
 fi
-getfile "$OUT/bin/cacert.pem" https://curl.se/ca/cacert.pem || echo "!! no CA bundle: search-result covers may not load"
-chmod +x "$OUT"/bin/* 2>/dev/null || true
-for f in yt-dlp qjs ffmpeg; do [ -s "$OUT/bin/$f" ] || echo "!! bin/$f is missing - the downloader will not work until you put it there (see README)"; done
-[ -s "$OUT/fonts/font.otf" ] || echo "!! Main font missing: put a CJK .otf/.ttf at Vibe/fonts/font.otf"
-# the no-USB variant: same app, USB menu entry compiled out, no usbmusic.sh
-cp -a dist/Vibe dist/Vibe-NoUSB
-cp /tmp/vibe_nousb dist/Vibe-NoUSB/vibe
-rm -f dist/Vibe-NoUSB/usbmusic.sh
-(cd dist && zip -qr Vibe.zip Vibe && zip -qr Vibe-NoUSB.zip Vibe-NoUSB)
-echo "Built dist/Vibe (with USB) and dist/Vibe-NoUSB"
+echo "=== Build finished successfully ==="

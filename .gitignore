@@ -1,0 +1,23 @@
+# Build & packaging outputs
+vibe
+build/
+dist/
+*.o
+*.a
+*.zip
+
+# Runtime logs, caches & user configs
+*.log
+*.log.old
+settings.cfg
+resume.cfg
+playlists.cfg
+cache/
+debug
+
+# Python & OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.env

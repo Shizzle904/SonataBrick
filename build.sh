@@ -1,4 +1,4 @@
-#!/bin/sh
+!/bin/sh
 # One command build. Needs Docker + internet. Output: dist/Vibe (with USB) and dist/Vibe-NoUSB, plus zips
 set -e
 cd "$(dirname "$0")"

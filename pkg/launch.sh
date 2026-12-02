@@ -4,29 +4,67 @@ APPDIR="$(dirname "$0")"
 cd "$APPDIR" || exit 1
 export LD_LIBRARY_PATH="/usr/trimui/lib:$APPDIR/lib:$LD_LIBRARY_PATH"
 export SDL_NOMOUSE=1
+chmod +x ./vibe ./ctl.sh ./usbmusic.sh ./screentest.sh 2>/dev/null || true
 
-CTL=/tmp/vibe.ctl; PIDF=/tmp/vibe.pid; UIF=/tmp/vibe.ui
+CTL=/tmp/vibe.ctl
+PIDF=/tmp/vibe.pid
+UIF=/tmp/vibe.ui
 
-if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
+if [ -f app.log ]; then
+    LOG_SZ=$(wc -c < app.log 2>/dev/null || echo 0)
+    if [ "$LOG_SZ" -gt 524288 ] 2>/dev/null; then
+        mv -f app.log app.log.old 2>/dev/null || : > app.log
+    fi
+fi
+
+if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
     # Already playing in the background: bring its UI back.
     touch "$UIF"
     echo show > "$CTL"
 else
     rm -f "$PIDF" "$CTL"
     touch "$UIF"
-    # setsid so the player survives this script exiting (background play)
-    ( setsid ./vibe >> app.log 2>&1 < /dev/null & )
+    echo "=== launch $(date) ===" >> app.log
+    if command -v setsid >/dev/null 2>&1; then
+        ( setsid ./vibe >> app.log 2>&1 < /dev/null & )
+    else
+        # TrimUI Stock OS BusyBox lacks setsid; detach with ignored SIGHUP
+        ( trap '' HUP; ./vibe >> app.log 2>&1 < /dev/null & )
+    fi
 fi
 
-# Stay alive while the player owns the screen so the OS keeps the launcher hidden.
+# Stay alive while the player owns the screen so MainUI keeps the launcher hidden.
 i=0
 while [ -f "$UIF" ]; do
     if [ -f "$PIDF" ]; then
-        kill -0 "$(cat "$PIDF")" 2>/dev/null || break
+        kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null || break
     else
-        i=$((i + 1)); [ "$i" -gt 100 ] && break
+        i=$((i + 1))
+        [ "$i" -gt 100 ] && break
     fi
     sleep 0.3 2>/dev/null || sleep 1
 done
 rm -f "$UIF"
+
+# Crash / exit hardware recovery fallback (only when ./vibe is no longer running)
+ALIVE=0
+if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
+    ALIVE=1
+fi
+if [ "$ALIVE" -eq 0 ]; then
+    if [ -f /tmp/vibe_stopped_pids ]; then
+        while read -r pid; do
+            [ -n "$pid" ] && kill -CONT "$pid" 2>/dev/null || true
+        done < /tmp/vibe_stopped_pids
+        rm -f /tmp/vibe_stopped_pids
+    fi
+    for c in 1 2 3; do
+        echo 1 > "/sys/devices/system/cpu/cpu$c/online" 2>/dev/null || true
+    done
+    if [ -f /tmp/vibe_keep_awake ]; then
+        rm -f /tmp/stay_awake /tmp/stay_alive /tmp/vibe_keep_awake
+    fi
+    killall -CONT cpumax_boot.sh 2>/dev/null || true
+    killall -CONT led_daemon.sh 2>/dev/null || true
+fi
 exit 0

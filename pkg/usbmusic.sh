@@ -1,4 +1,4 @@
-#!/bin/sh
+!/bin/sh
 # usbmusic.sh start|stop|status
 # Exposes ONLY /mnt/SDCARD/Music to a USB host over MTP, using the stock MtpDaemon.
 # The daemon's storage root is hard-coded to /mnt/UDISK, so a second copy is started in

@@ -2,6 +2,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#define ENGINE_MAX_USB_RATES 16
+
 typedef struct {
     int    valid;      /* a track has actually started playing */
     int    song;       /* index into g_songs */
@@ -9,10 +11,38 @@ typedef struct {
     double elapsed, dur;
 } Snap;
 
+typedef struct {
+    int use_usb;
+    int card_index;
+    int hi_res_32bit;
+    int native_rate;
+    int supported_rates[ENGINE_MAX_USB_RATES];
+    int num_supported_rates;
+} EngineAudioConfig;
+
+typedef struct {
+    int  using_usb;
+    int  card_index;
+    int  sample_rate;
+    int  bit_depth;
+    int  is_float;
+    int  playing_valid;
+    int  src_sample_rate;
+    int  src_bit_depth;
+    int  src_channels;
+    int  src_bitrate_kbps;
+    char src_codec[24];
+} EngineAudioInfo;
+
 extern volatile int g_track_changed;
 
 int  engine_init(void);
 void engine_shutdown(void);
+
+void engine_reconfigure_audio(const EngineAudioConfig *cfg, int force_pause);
+void engine_get_audio_info(EngineAudioInfo *out);
+void engine_set_vu_enabled(int enabled);
+void engine_get_vu(float *out_l, float *out_r);
 
 void engine_start_queue(const int *songs, int n, int startpos); /* songs==NULL: whole library, startpos = song index */
 int  engine_shuffle_queue(const int *songs, int n);              /* returns first song */
@@ -28,10 +58,10 @@ int  engine_peek(int16_t *out, int frames);   /* upcoming samples, for the visua
 void engine_reset(void);     /* stop and clear the queue */
 void engine_resize(void);    /* call after g_songs changed */
 const char *engine_audio_info(void);          /* which SDL audio driver / format we actually got */
-int  engine_diag(char *buf, size_t sz);          /* 1 if there were underruns / late callbacks since the last call */
-void engine_set_vis_sync(int ms);          /* visualizer timing offset (positive = later) */
-void engine_start_queue_seek(const int *songs, int n, int startpos, double seek);   /* like engine_start_queue, starting seek seconds in */
-void engine_set_modes(int shuffle, int repeat);                                          /* restore shuffle / repeat (0 off, 1 all, 2 one) */
-void  engine_eq_set(int band, float db);   /* 10 bands (31 Hz .. 16 kHz), -12..+12 dB, applies to everything */
+int  engine_diag(char *buf, size_t sz);       /* 1 if there were underruns / late callbacks since the last call */
+void engine_set_vis_sync(int ms);             /* visualizer timing offset (positive = later) */
+void engine_start_queue_seek(const int *songs, int n, int startpos, double seek);
+void engine_set_modes(int shuffle, int repeat);
+void  engine_eq_set(int band, float db);      /* 10 bands (31 Hz .. 16 kHz), -12..+12 dB */
 float engine_eq_get(int band);
 void  engine_eq_reset(void);                  /* back to flat */

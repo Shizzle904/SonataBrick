@@ -1,7 +1,7 @@
 {
-  "label": "Vibe",
+  "label": "Sonata",
   "icon": "icon.png",
   "iconsel": "icon.png",
   "launch": "launch.sh",
-  "description": "Vibe - gapless music player, album browser and YouTube Music downloader"
+  "description": "SonataBrick - TrimUI Brick Hi-Res music player with UsbAudio passthrough, LED VU & Chinese UI"
 }

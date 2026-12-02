@@ -21,6 +21,11 @@
 #include "engine.h"
 #include "browse.h"
 #include "dl.h"
+#include "platform.h"
+#include "usbaudio_link.h"
+#include "i18n.h"
+
+UiLang g_ui_lang = LANG_ZH;
 
 #define CTL_PATH "/tmp/vibe.ctl"   /* echo toggle|play|pause|next|prev|show|quit > this */
 #define PID_PATH "/tmp/vibe.pid"
@@ -453,72 +458,11 @@ static int loader_poll(void) {
     return got;
 }
 
-/* ============================ platform bits ============================ */
-static int bl_saved = -1, bl_default = 128;
-
-static int bl_read(void) {
-    glob_t g; int v = -1;
-    if (glob("/sys/class/backlight/*/brightness", 0, NULL, &g) == 0) {
-        FILE *f = fopen(g.gl_pathv[0], "r"); if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); }
-        globfree(&g); return v;
-    }
-    FILE *f = fopen("/sys/class/disp/disp/attr/lcdbl", "r");
-    if (f) {
-        char b[256]; size_t n = fread(b, 1, sizeof b - 1, f); b[n] = 0; fclose(f);
-        char *p = b, *end; long last = -1;
-        while (*p) { long x = strtol(p, &end, 10); if (end != p) { last = x; p = end; } else p++; }
-        if (last > 0 && last <= 255) v = (int)last;
-    }
-    return v;
-}
-static void bl_write(int v) {
-    glob_t g;
-    if (glob("/sys/class/backlight/*/brightness", 0, NULL, &g) == 0) {
-        FILE *f = fopen(g.gl_pathv[0], "w"); if (f) { fprintf(f, "%d", v); fclose(f); }
-        globfree(&g); return;
-    }
-    FILE *f = fopen("/sys/class/disp/disp/attr/lcdbl", "w");
-    if (f) { fprintf(f, "lcd0 1 %d", v); fclose(f); }
-}
-
-static char scr_off_cmd[200], scr_on_cmd[200];      /* optional shell commands from buttons.ini */
-static int screen_ioctl = 1, screen_backlight = 0, screen_blank = 0;
-/* screen_ioctl: change the brightness through /dev/disp, the way the stock OS does (0 = dark, then put the old value back).
-   screen_backlight / screen_blank are extra, off by default: cutting the backlight or blanking the framebuffer behind the
-   stock OS's back confused its brightness keys and hid its overlays after waking. */
-static int bl_via_ioctl;
-static void disp_backlight(int on) {                /* DISP_LCD_BACKLIGHT_ENABLE = 0x104, DISABLE = 0x105 */
-    int fd = open("/dev/disp", O_RDWR);
-    if (fd < 0) return;
-    unsigned long args[4] = { 0, 0, 0, 0 };
-    if (ioctl(fd, on ? 0x104 : 0x105, args)) {}
-    close(fd);
-}
-static int disp_get_brightness(void) {              /* DISP_LCD_GET_BRIGHTNESS = 0x103 (returns the value) */
-    int fd = open("/dev/disp", O_RDWR);
-    if (fd < 0) return -1;
-    unsigned long args[4] = { 0, 0, 0, 0 };
-    int v = ioctl(fd, 0x103, args);
-    close(fd);
-    return v;
-}
-static int disp_set_brightness(int v) {             /* DISP_LCD_SET_BRIGHTNESS = 0x102 */
-    int fd = open("/dev/disp", O_RDWR);
-    if (fd < 0) return -1;
-    unsigned long args[4] = { 0, (unsigned long)v, 0, 0 };
-    int r = ioctl(fd, 0x102, args);
-    close(fd);
-    return r;
-}
-static void panel_power(int on) {
-    const char *cmd = on ? scr_on_cmd : scr_off_cmd;
-    if (cmd[0]) { if (system(cmd)) {} }
-    if (screen_backlight) disp_backlight(on);
-    if (screen_blank) {                                       /* 4 = power the panel down, 0 = back on */
-        FILE *f = fopen("/sys/class/graphics/fb0/blank", "w");
-        if (f) { fprintf(f, "%d", on ? 0 : 4); fclose(f); }
-    }
-}
+/* ============================ platform bits (delegated to platform.c) ============================ */
+static int bl_default = 128;
+static char scr_off_cmd[200], scr_on_cmd[200];
+static int screen_ioctl = 1, screen_backlight = 0;
+static int dim_brightness_cfg = 2, dim_overlay_alpha_cfg = 165, led_dim_scale_cfg = 15;
 
 /* ============================ input ============================ */
 enum { BT_UP, BT_DOWN, BT_LEFT, BT_RIGHT, BT_A, BT_B, BT_X, BT_Y, BT_L1, BT_R1, BT_SELECT, BT_START, BT_MENU, BT_L2, BT_R2, BT_COUNT };
@@ -532,7 +476,7 @@ typedef struct { unsigned mask; int hold, armed, fired; Uint32 t0; } Hotkey;
 static Hotkey hks[HK_N];
 static int jsmap[BT_COUNT] = { -1, -1, -1, -1, 1, 0, 3, 2, 4, 5, 6, 7, 8, -1, -1 };   /* /dev/input/js0 button numbers */
 static int audio_log = 1;
-static int led_on_cfg = 1, led_screen_off = 1;    /* LED sync (menu), and "LEDs dark while the screen is off" (buttons.ini) */
+static int led_screen_off = 1;    /* "LEDs dark while the screen is off" (buttons.ini) */
 static int toast_on = 1, clock_12h = 0, vis_ms = 33;     /* vis_ms: milliseconds per visualizer frame */
 static int axis_l2 = 2, axis_r2 = 5;      /* L2/R2 triggers are analog axes on the Brick */
 
@@ -564,7 +508,10 @@ static void load_buttons(void) {
         line[strcspn(line, " \t")] = 0;
         if (!strcasecmp(line, "screen_ioctl")) { screen_ioctl = v; continue; }
         if (!strcasecmp(line, "screen_backlight")) { screen_backlight = v; continue; }
-        if (!strcasecmp(line, "screen_blank")) { screen_blank = v; continue; }
+        if (!strcasecmp(line, "screen_blank")) { /* never blank fb0 on Brick Stock OS */ continue; }
+        if (!strcasecmp(line, "dim_brightness")) { dim_brightness_cfg = v; continue; }
+        if (!strcasecmp(line, "dim_overlay_alpha")) { dim_overlay_alpha_cfg = v; continue; }
+        if (!strcasecmp(line, "led_dim_scale")) { led_dim_scale_cfg = v; continue; }
         if (!strcasecmp(line, "audio_log"))    { audio_log = v; continue; }
         if (!strcasecmp(line, "led_screen_off")) { led_screen_off = v; continue; }
         if (!strcasecmp(line, "vis_sync_ms"))  { engine_set_vis_sync(v); continue; }
@@ -583,14 +530,31 @@ static void load_buttons(void) {
         int i = bt_from_name(line); if (i >= BT_A) jmap[i] = v;
     }
     fclose(f);
+    platform_set_display_opts(screen_ioctl, screen_backlight, bl_default, scr_off_cmd, scr_on_cmd);
+    platform_set_dim_opts(dim_brightness_cfg, dim_overlay_alpha_cfg, led_dim_scale_cfg);
+    platform_led_set_screen_off_dark(led_screen_off);
 }
 
 /* ============================ app state ============================ */
-enum { SCR_GRID, SCR_NOW, SCR_SEARCH, SCR_EQ, SCR_TAGS, SCR_PLNAME };
-enum { M_RESUME, M_BG, M_OFF, M_QUIT, M_USB, M_THEME, M_RESCAN, M_SEARCH, M_LED, M_EQ, M_TAGS, M_SETTINGS, M_ADDPL };
+enum { SCR_GRID, SCR_NOW, SCR_SEARCH, SCR_EQ, SCR_TAGS, SCR_PLNAME, SCR_USB_AUDIO, SCR_USB_DAC_DETAIL };
+enum {
+    M_RESUME, M_BG, M_QUIT, M_USB_MTP, M_THEME, M_RESCAN, M_SEARCH,
+    M_EQ, M_TAGS, M_ADDPL, M_LANG,
+    M_KEEP_AWAKE, M_ECO, M_CPU, M_LED, M_DIM, M_USB_AUDIO
+};
 static int scr = SCR_GRID, dirty = 1, pending_song = -1, anim;
-static int menu_open, menu_sel, menu_n, menu_ids[12];
-static int screen_off, bg, want_quit, dbg;
+static int menu_open, menu_col, menu_sel;
+static int menu_l_ids[10], menu_l_n, menu_r_ids[10], menu_r_n;
+static int bg, want_quit, dbg;
+static int g_keep_awake_cfg = 1;
+static int g_poweroff_modal = 0, g_poweroff_sel = 0; /* 0 = Cancel, 1 = Save & Poweroff */
+static Uint32 g_dim_last_a_ms = 0;
+static char g_dim_eq_saved_id[32] = "";
+static UsbLinkConfig g_usb_cfg = { 1, 1, 1, USB_HOTPLUG_MODE_FULL, USB_DIM_EQ_NONE };
+static UsbDacDetail g_dac_detail;
+static int g_dac_detail_scroll = 0;
+static int g_usb_sel = 0, g_usb_prev_scr = SCR_GRID;
+#define USB_OPT_COUNT 8
 static const char *music_root = DEFAULT_MUSIC;
 /* what was playing last time (resume.cfg), and how the current queue was built (so it can be rebuilt) */
 static int q_kind;                                        /* 1 = Songs order, 2 = album then the rest, 3 = whole library (shuffle all) */
@@ -598,11 +562,9 @@ static int rs_valid, rs_kind, rs_shuffle, rs_repeat; static double rs_pos; stati
 static Uint32 last_input;            /* ticks of the last button event (for audio.log) */
 static int usb_on, usb_dirty;      /* USB Music (MTP) mode; dirty = library may have changed */
 static int vis_mode;               /* 0 off, 1 bars, 2 waveform, 3 circle */
-static void led_restore(void);
 typedef struct { char name[40]; uint32_t color, bg, bar, color2; int has_bg, has_bar, has_c2; } Theme;   /* color2 (optional) turns the glow into a gradient */   /* color 0 = follow the album art */
 static Theme themes[64]; static int nthemes, theme_cur;
 static int theme_open, theme_sel, theme_top, theme_orig;
-static int set_open, set_sel, set_n, set_ids[4];          /* Settings sub-menu (Theme, LED sync, Rescan) */
 static int pick_open, pick_sel, pick_top;                 /* "Add to playlist" picker */
 #define TINT_ALPHA 204                                    /* Now Playing: strength (0-255) of the theme-colored veil over the blurred art; alternate themes only */
 
@@ -661,17 +623,53 @@ static void theme_rgb(int kind, int dr, int dg, int db, int *r, int *g, int *b) 
 }
 static void settings_save(void) {
     FILE *f = fopen("settings.cfg", "w"); if (!f) return;
-    fprintf(f, "theme=%s\nvis=%d\nled=%d\neq=", themes[theme_cur].name, vis_mode, led_on_cfg);
+    fprintf(f, "theme=%s\nvis=%d\nled=%d\nled_mode=%d\nlang=%s\nkeep_awake=%d\neco_mode=%d\ncpu_mode=%d\n",
+            themes[theme_cur].name, vis_mode, platform_led_get_mode() != LED_MODE_OFF ? 1 : 0,
+            (int)platform_led_get_mode(), g_ui_lang == LANG_ZH ? "zh" : "en",
+            g_keep_awake_cfg, (int)platform_eco_get_mode(), (int)platform_cpu_get_mode());
+    fprintf(f, "usb_link_enabled=%d\nusb_hi_res_32bit=%d\nusb_native_rate=%d\nusb_hotplug_mode=%d\nusb_dim_eq_preset=%d\neq=",
+            g_usb_cfg.enabled, g_usb_cfg.hi_res_32bit, g_usb_cfg.native_rate,
+            g_usb_cfg.hotplug_mode, g_usb_cfg.dim_eq_preset);
     for (int k = 0; k < 10; k++) fprintf(f, "%d%s", (int)lroundf(engine_eq_get(k)), k < 9 ? "," : "\n");
     fclose(f);
 }
 static void settings_load(void) {
     FILE *f = fopen("settings.cfg", "r"); if (!f) return;
-    char line[96];
+    char line[128];
+    int has_led_mode = 0;
     while (fgets(line, sizeof line, f)) {
         line[strcspn(line, "\r\n")] = 0;
         if (!strncmp(line, "vis=", 4)) vis_mode = atoi(line + 4) & 3;
-        else if (!strncmp(line, "led=", 4)) led_on_cfg = atoi(line + 4) != 0;
+        else if (!strncmp(line, "led_mode=", 9)) {
+            int m = atoi(line + 9);
+            if (m >= 0 && m < LED_MODE_COUNT) { platform_led_set_mode((LedMode)m); has_led_mode = 1; }
+        }
+        else if (!strncmp(line, "led=", 4)) {
+            if (!has_led_mode) platform_led_set_mode(atoi(line + 4) ? LED_MODE_VU : LED_MODE_OFF);
+        }
+        else if (!strncmp(line, "lang=", 5)) {
+            g_ui_lang = (!strcasecmp(line + 5, "en")) ? LANG_EN : LANG_ZH;
+        }
+        else if (!strncmp(line, "keep_awake=", 11)) g_keep_awake_cfg = atoi(line + 11) != 0;
+        else if (!strncmp(line, "eco_mode=", 9)) {
+            int m = atoi(line + 9);
+            if (m >= 0 && m < ECO_MODE_COUNT) platform_eco_set_mode((EcoMode)m);
+        }
+        else if (!strncmp(line, "cpu_mode=", 9)) {
+            int m = atoi(line + 9);
+            if (m >= 0 && m < CPU_MODE_COUNT) platform_cpu_set_mode((CpuMode)m);
+        }
+        else if (!strncmp(line, "usb_link_enabled=", 17)) g_usb_cfg.enabled = atoi(line + 17) != 0;
+        else if (!strncmp(line, "usb_hi_res_32bit=", 17)) g_usb_cfg.hi_res_32bit = atoi(line + 17) != 0;
+        else if (!strncmp(line, "usb_native_rate=", 16))  g_usb_cfg.native_rate = atoi(line + 16) != 0;
+        else if (!strncmp(line, "usb_hotplug_mode=", 17)) {
+            int m = atoi(line + 17);
+            if (m >= 0 && m < USB_HOTPLUG_MODE_COUNT) g_usb_cfg.hotplug_mode = m;
+        }
+        else if (!strncmp(line, "usb_dim_eq_preset=", 18)) {
+            int m = atoi(line + 18);
+            if (m >= 0 && m < USB_DIM_EQ_COUNT) g_usb_cfg.dim_eq_preset = m;
+        }
         else if (!strncmp(line, "eq=", 3)) { char *p = line + 3; for (int k = 0; k < 10 && *p; k++) { engine_eq_set(k, (float)atoi(p)); char *c = strchr(p, ','); if (!c) break; p = c + 1; } }
         else if (!strncmp(line, "theme=", 6)) { const char *tn = theme_alias(line + 6); for (int i = 0; i < nthemes; i++) if (!strcasecmp(themes[i].name, tn)) theme_cur = i; }
     }
@@ -695,7 +693,14 @@ static void grid_layout(void) {
 }
 
 /* ---------- gfx lifecycle ---------- */
-static const char *FONT_PATHS[] = { "fonts/font.otf", "fonts/font.ttf", NULL };
+static const char *FONT_PATHS[] = {
+    "fonts/font.otf",
+    "fonts/font.ttf",
+    "/mnt/SDCARD/Apps/SonataBrick/fonts/font.otf",
+    "/mnt/SDCARD/Apps/Vibe/fonts/font.otf",
+    "/mnt/SDCARD/Apps/FileManager/res/DroidSansFallback.ttf",
+    NULL
+};
 
 static int gfx_init(void) {
     if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) < 0) return -1;
@@ -1140,26 +1145,32 @@ static void draw_header(const View *v, int n) {
     char b[200] = "";
     int tabs_end = S(24);
     if (vd == 0) {
-        static const char *tn[NTABS] = { "Albums", "Artists", "Songs", "Playlists", "Download" };
+        const char *tn[NTABS] = {
+            TR("专辑", "Albums"), TR("艺人", "Artists"), TR("歌曲", "Songs"),
+            TR("歌单", "Playlists"), TR("下载", "Download")
+        };
         int x = S(24);
+        int fh_l = fonts[F_L] ? TTF_FontHeight(fonts[F_L]) : S(36);
+        int ty = (S(60) - fh_l) / 2 - S(2);
         for (int i = 0; i < NTABS; i++) {
-            int w = draw_text(F_L, tn[i], x, S(10), 0, 0, i == tab ? WHITE : DIM);
+            int w = draw_text(F_L, tn[i], x, ty, 0, 0, i == tab ? WHITE : DIM);
             if (i == tab) {
                 fill(x, S(50), w, S(8), (int)gcol[0], (int)gcol[1], (int)gcol[2], 70);
                 fill(x, S(53), w, S(3), (int)gcol[0], (int)gcol[1], (int)gcol[2], 255);
             }
-            x += w + S(34);
+            x += w + S(32);
         }
-        tabs_end = x - S(34);
+        tabs_end = x - S(32);
     } else if (v->kind == VK_ALBUM_SONGS) {
         tabs_end = S(24) + draw_text(F_L, g_albums[v->param].name, S(24), S(10), W * 2 / 3, 0, WHITE);
-        snprintf(b, sizeof b, "%s  \xC2\xB7  %d tracks", g_albums[v->param].artist, n);
+        snprintf(b, sizeof b, TR("%s  \xC2\xB7  %d 首曲目", "%s  \xC2\xB7  %d tracks"), g_albums[v->param].artist, n);
     } else if (v->kind == VK_PL_SONGS) {
         tabs_end = S(24) + draw_text(F_L, pls[v->param].name, S(24), S(10), W * 2 / 3, 0, WHITE);
-        snprintf(b, sizeof b, "%d song%s", n, n == 1 ? "" : "s");
+        if (g_ui_lang == LANG_ZH) snprintf(b, sizeof b, "%d 首歌曲", n);
+        else snprintf(b, sizeof b, "%d song%s", n, n == 1 ? "" : "s");
     } else {
         tabs_end = S(24) + draw_text(F_L, g_artists[v->param].name, S(24), S(10), W * 2 / 3, 0, WHITE);
-        snprintf(b, sizeof b, "%d albums", n);
+        snprintf(b, sizeof b, TR("%d 张专辑", "%d albums"), n);
     }
     int cl = draw_clock_battery();
     int gap = cl - S(24) - (tabs_end + S(24)), xr = cl - S(24);
@@ -1207,7 +1218,12 @@ static void draw_browse(void) {
             int rep = item_rep(v, i);
             request_thumb(rep, g_T);
             const char *l1, *l2; char sub[48];
-            if (v->kind == VK_ARTISTS) { l1 = g_artists[i].name; snprintf(sub, sizeof sub, "%d album%s", g_artists[i].nalb, g_artists[i].nalb == 1 ? "" : "s"); l2 = sub; }
+            if (v->kind == VK_ARTISTS) {
+                l1 = g_artists[i].name;
+                if (g_ui_lang == LANG_ZH) snprintf(sub, sizeof sub, "%d 张专辑", g_artists[i].nalb);
+                else snprintf(sub, sizeof sub, "%d album%s", g_artists[i].nalb, g_artists[i].nalb == 1 ? "" : "s");
+                l2 = sub;
+            }
             else { int a = album_of(v, i); l1 = g_albums[a].name; l2 = g_albums[a].artist; }
             float amt = i == v->sel ? v->camt : (i == v->psel ? v->pamt : 0.f);
             if (amt >= 0.001f && nr < 2) {             /* drawn later, on top */
@@ -1262,8 +1278,10 @@ static void draw_browse(void) {
     }
     SDL_RenderSetClipRect(ren, NULL);
     if (n == 0 && v->kind == VK_PL_SONGS) {
-        draw_text(F_M, "This playlist is empty.", W / 2, H / 2 - S(40), W - S(100), 1, GRAY);
-        draw_text(F_S, "Open a song's Now Playing screen, press MENU and choose Add to playlist.", W / 2, H / 2, W - S(100), 1, DIM);
+        draw_text(F_M, TR("此歌单为空", "This playlist is empty."), W / 2, H / 2 - S(40), W - S(100), 1, GRAY);
+        draw_text(F_S, TR("在正在播放界面按 MENU 选择「添加到歌单」即可添加歌曲",
+                          "Open a song's Now Playing screen, press MENU and choose Add to playlist."),
+                  W / 2, H / 2, W - S(100), 1, DIM);
     }
     draw_header(v, n);
     int br, bg_, bb;
@@ -1271,10 +1289,13 @@ static void draw_browse(void) {
     fill(0, H - S(40), W, S(40), br, bg_, bb, 255);
     fill(0, H - S(40), W, 1, (int)gcol[0], (int)gcol[1], (int)gcol[2], 110);
     draw_text(F_S, v->kind == VK_PL_SONGS
-        ? "A Play   B Back   START Shuffle playlist   X Remove song   Y Now playing   SELECT Screen off   MENU Options"
+        ? TR("A 播放   B 返回   START 随机播歌单   X 移除歌曲   Y 正在播放   SELECT 息屏   MENU 菜单",
+             "A Play   B Back   START Shuffle playlist   X Remove song   Y Now playing   SELECT Screen off   MENU Options")
         : vd == 0
-        ? "A Open/Play   L1/R1 Tabs   START Shuffle all   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options"
-        : "A Open/Play   B Back   START Shuffle all   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options",
+        ? TR("A 打开/播放   L1/R1 切页   START 全部随机   X 随机开关   Y 正在播放   SELECT 息屏   MENU 菜单",
+             "A Open/Play   L1/R1 Tabs   START Shuffle all   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options")
+        : TR("A 打开/播放   B 返回   START 全部随机   X 随机开关   Y 正在播放   SELECT 息屏   MENU 菜单",
+             "A Open/Play   B Back   START Shuffle all   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options"),
         W / 2, H - S(30), W - S(20), 1, DIM);
 }
 
@@ -1325,6 +1346,12 @@ static void icon_repeat(int cx, int cy, int mode) {
     if (mode == 2) draw_text(F_S, "1", cx, cy - S(13), 0, 1, (SDL_Color){ (Uint8)r, (Uint8)g, (Uint8)b, 255 });
 }
 
+static void fmt_rate_khz(int hz, char *out, size_t n) {
+    if (hz <= 0) { snprintf(out, n, "--"); return; }
+    if ((hz % 1000) == 0) snprintf(out, n, "%d kHz", hz / 1000);
+    else snprintf(out, n, "%.1f kHz", (double)hz / 1000.0);
+}
+
 static void draw_now(void) {
     int song = sn.valid ? sn.song : pending_song;
     update_now_art(song);
@@ -1336,7 +1363,7 @@ static void draw_now(void) {
     }
     if (theme_cur > 0) fill(0, 0, W, H, (int)gcol[0] * 45 / 100, (int)gcol[1] * 45 / 100, (int)gcol[2] * 45 / 100, TINT_ALPHA);   /* other themes: veil in a darkened copy of the current glow color */
     else { int tr, tg, tb; theme_rgb(0, 0, 0, 0, &tr, &tg, &tb); fill(0, 0, W, H, tr, tg, tb, 120); }          /* default theme: plain dark veil */
-    if (song < 0) { draw_text(F_L, "Loading...", W / 2, H / 2, 0, 1, WHITE); return; }
+    if (song < 0) { draw_text(F_L, TR("加载中...", "Loading..."), W / 2, H / 2, 0, 1, WHITE); return; }
 
     anim = 0;
     glow_target(pick_color(now_state == 2 ? now_col : th_color(song)));
@@ -1353,9 +1380,25 @@ static void draw_now(void) {
 
     int tx = ax + A + S(40), tw = W - tx - S(36), ty = top + S(40);
     int h = draw_text_wrap(F_L, g_songs[song].title, tx, ty, tw, S(150), WHITE);
-    const char *ar = g_songs[song].artist[0] ? g_songs[song].artist : "Unknown artist";
+    const char *ar = g_songs[song].artist[0] ? g_songs[song].artist : TR("未知艺人", "Unknown artist");
     draw_text(F_M, ar, tx, ty + h + S(12), tw, 0, GRAY);
     if (g_songs[song].album[0]) draw_text(F_S, g_songs[song].album, tx, ty + h + S(52), tw, 0, DIM);
+
+    /* Audio output chain badge (USB DAC Hi-Res / codec & sample rate) */
+    EngineAudioInfo ainfo;
+    engine_get_audio_info(&ainfo);
+    if (ainfo.playing_valid) {
+        char sr_s[24], badge[128];
+        fmt_rate_khz(ainfo.sample_rate, sr_s, sizeof(sr_s));
+        if (ainfo.using_usb) {
+            snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 %s \xC2\xB7 %s",
+                     ainfo.is_float ? "32-bit Float" : (ainfo.bit_depth == 32 ? "32-bit" : "16-bit"), sr_s);
+        } else {
+            const char *cd = ainfo.src_codec[0] ? ainfo.src_codec : "PCM";
+            snprintf(badge, sizeof(badge), "%s \xC2\xB7 %s", cd, sr_s);
+        }
+        draw_text(F_S, badge, tx, ty + h + S(92), tw, 0, ainfo.using_usb ? ACCENT : DIM);
+    }
 
     int bw = S(640), bx = (W - bw) / 2, by = H - S(150);               /* player: bottom center */
     fill(bx, by, bw, S(6), 255, 255, 255, 60);
@@ -1383,9 +1426,12 @@ static void draw_now(void) {
 
     icon_shuffle(bx + S(30), cy, sn.shuffle);
     icon_repeat(bx + bw - S(30), cy, sn.repeat);
-    static const char *vn[] = { "Off", "Bars", "Wave", "Circle" };
-    char hint[200];
-    snprintf(hint, sizeof hint, "A Pause   L1/R1 Track   Left/Right Seek   L2/R2 Visualizer: %s   X Shuffle   Y Repeat   START Album   B Back", vn[vis_mode]);
+    const char *vn[4] = { TR("关闭", "Off"), TR("频谱", "Bars"), TR("波形", "Wave"), TR("圆环", "Circle") };
+    char hint[240];
+    snprintf(hint, sizeof hint,
+             TR("A 暂停   L1/R1 切歌   左右 快进退   L2/R2 动效: %s   X 随机   Y 循环   START 专辑   B 返回",
+                "A Pause   L1/R1 Track   Left/Right Seek   L2/R2 Visualizer: %s   X Shuffle   Y Repeat   START Album   B Back"),
+             vn[vis_mode]);
     draw_text(F_S, hint, W / 2, H - S(26), W - S(20), 1, DIM);
 }
 
@@ -1416,16 +1462,21 @@ static void draw_playlists(View *v, int n) {
     if (v->sel >= v->top + vis) v->top = v->sel - vis + 1;
     for (int i = v->top; i < n && i < v->top + vis; i++) {
         int y = y0 + S(8) + (i - v->top) * rowh, sel = (i == v->sel);
-        if (i == 0) draw_text(F_L, "+  New Playlist", x + S(20), y + S(18), w - S(40), 0, sel ? WHITE : ACCENT);
+        if (i == 0) draw_text(F_L, TR("+  新建歌单", "+  New Playlist"), x + S(20), y + S(18), w - S(40), 0, sel ? WHITE : ACCENT);
         else {
-            char sub[48]; snprintf(sub, sizeof sub, "%d song%s", pls[i - 1].n, pls[i - 1].n == 1 ? "" : "s");
+            char sub[48];
+            if (g_ui_lang == LANG_ZH) snprintf(sub, sizeof sub, "%d 首歌曲", pls[i - 1].n);
+            else snprintf(sub, sizeof sub, "%d song%s", pls[i - 1].n, pls[i - 1].n == 1 ? "" : "s");
             draw_text(F_L, pls[i - 1].name, x + S(20), y + S(6), w - S(40), 0, sel ? WHITE : GRAY);
             draw_text(F_S, sub, x + S(20), y + S(42), w - S(40), 0, DIM);
         }
         if (sel) glow_rect(x - S(8), y, w + S(16), rowh - S(10));
     }
-    draw_footer(v->sel == 0 ? "A Create   L1/R1 Tabs   START Shuffle all   Y Now playing   SELECT Screen off   MENU Options"
-                            : "A Open   X Delete   L1/R1 Tabs   START Shuffle all   Y Now playing   SELECT Screen off   MENU Options");
+    draw_footer(v->sel == 0
+        ? TR("A 新建   L1/R1 切页   START 全部随机   Y 正在播放   SELECT 息屏   MENU 菜单",
+             "A Create   L1/R1 Tabs   START Shuffle all   Y Now playing   SELECT Screen off   MENU Options")
+        : TR("A 打开   X 删除   L1/R1 切页   START 全部随机   Y 正在播放   SELECT 息屏   MENU 菜单",
+             "A Open   X Delete   L1/R1 Tabs   START Shuffle all   Y Now playing   SELECT Screen off   MENU Options"));
     draw_header(v, n);
 }
 static void draw_title_header(const char *title, const char *right) {
@@ -1479,8 +1530,8 @@ static void kbd_draw(const Kbd *k, int x0, int y0, int kw, int kh, int focused, 
         if (sel) glow_rect(x + 2, y + 2, kw - 4, kh - 4);
     }
     static const char *lname[3] = { "abc", "ABC", "#+=" };
-    char l0[24]; snprintf(l0, sizeof l0, "Layer: %s", lname[k->layer]);
-    const char *lab[5] = { l0, "Space", "Delete", a3, a4 };
+    char l0[32]; snprintf(l0, sizeof l0, TR("键盘: %s", "Layer: %s"), lname[k->layer]);
+    const char *lab[5] = { l0, TR("空格", "Space"), TR("退格", "Delete"), a3, a4 };
     int aw = 2 * kw, ay = y0 + 4 * kh + S(6), af = kw >= S(70) ? F_M : F_S;
     for (int i = 0; i < 5; i++) {
         int x = x0 + i * aw, sel = focused && k->y == 4 && k->x == i;
@@ -1544,10 +1595,11 @@ static void draw_plname(void) {
     anim = 0; glow_target(pick_color(0x00DCFF)); glow_step();
     fill(0, 0, W, H, bgr, bgg, bgb, 255);
     int top = S(60), kw = S(86), kh = S(74), x0 = (W - 10 * kw) / 2;
-    kbd_box(&plkb, x0, top + S(24), 10 * kw, S(60), 1, "Playlist name");
-    kbd_draw(&plkb, x0, top + S(110), kw, kh, 1, "Create", "Cancel");
-    draw_footer("A Type   B Delete   X Space   Y Layer   L1/R1 Cursor   L2 Exit   START Create");
-    draw_title_header("New playlist", plname_song >= 0 ? "the current song is added" : "");
+    kbd_box(&plkb, x0, top + S(24), 10 * kw, S(60), 1, TR("输入歌单名称", "Playlist name"));
+    kbd_draw(&plkb, x0, top + S(110), kw, kh, 1, TR("创建", "Create"), TR("取消", "Cancel"));
+    draw_footer(TR("A 输入   B 退格   X 空格   Y 切换键盘   L1/R1 光标   L2 退出   START 创建",
+                   "A Type   B Delete   X Space   Y Layer   L1/R1 Cursor   L2 Exit   START Create"));
+    draw_title_header(TR("新建歌单", "New playlist"), plname_song >= 0 ? TR("将自动加入当前歌曲", "the current song is added") : "");
 }
 static void plname_press(int bt) {
     int r = kbd_press(&plkb, bt, 0);
@@ -1562,12 +1614,12 @@ static void plname_press(int bt) {
         if (q + need > n) { name[q] = 0; n = q; }
     }
     while (n > 0 && name[n - 1] == ' ') name[--n] = 0;
-    if (!name[0]) { ui_toast("Type a name first"); return; }
+    if (!name[0]) { ui_toast(TR("请先输入歌单名称", "Type a name first")); return; }
     int pi = pl_new(name);
-    if (pi < 0) { ui_toast("Couldn't create the playlist"); scr = plname_ret; return; }
+    if (pi < 0) { ui_toast(TR("创建歌单失败", "Couldn't create the playlist")); scr = plname_ret; return; }
     if (plname_song >= 0) pl_add_path(pi, g_songs[plname_song].path);
     pl_save();
-    char m[160]; snprintf(m, sizeof m, plname_song >= 0 ? "Created \"%s\" and added the song" : "Created \"%s\"", name); ui_toast(m);
+    char m[160]; snprintf(m, sizeof m, plname_song >= 0 ? TR("已创建「%s」并加入当前歌曲", "Created \"%s\" and added the song") : TR("已创建「%s」", "Created \"%s\""), name); ui_toast(m);
     scr = plname_ret;
     if (plname_ret == SCR_GRID && vd == 0 && vs[0].kind == VK_PLAYLISTS) vs[0].sel = pi + 1;
 }
@@ -1579,7 +1631,6 @@ static Kbd dlkb, urlkb;
 static char dl_flash[120]; static Uint32 dl_flash_t;
 static DlResult dres[DL_MAXRES]; static int dres_n, dres_state;
 static DlJob djob[DL_MAXJOB]; static int djob_n;
-static const char *DS_ITEMS[] = { "Search YouTube Music", "Enter URL or video ID", "Import links.txt from Music/Downloads", "Download queue", "Update downloader (yt-dlp)" };
 #define DS_NITEMS 5
 
 static void dl_flash_msg(const char *m) { snprintf(dl_flash, sizeof dl_flash, "%s", m); dl_flash_t = SDL_GetTicks(); }
@@ -1595,40 +1646,56 @@ static void draw_dl(void) {
     int top = S(60), rowh = S(78), x = S(28), w = W - S(56), vis = (H - top - S(40) - S(10)) / rowh;
     const char *title = "", *hint = ""; char rt[64] = "";
     if (ds == DS_HOME) {
+        const char *ds_items[DS_NITEMS] = {
+            TR("搜索 YouTube Music", "Search YouTube Music"),
+            TR("输入链接或视频 ID", "Enter URL or video ID"),
+            TR("导入 Music/Downloads/links.txt", "Import links.txt from Music/Downloads"),
+            TR("下载队列", "Download queue"),
+            TR("更新下载器 (yt-dlp)", "Update downloader (yt-dlp)")
+        };
         int act = 0; for (int i = 0; i < djob_n; i++) if (djob[i].state < 2) act++;
         for (int i = 0; i < DS_NITEMS; i++) {
-            int y = top + S(8) + i * rowh; char lb[96];
-            if (i == 3) snprintf(lb, sizeof lb, "Download queue  (%d active, %d total)", act, djob_n); else snprintf(lb, sizeof lb, "%s", DS_ITEMS[i]);
+            int y = top + S(8) + i * rowh; char lb[128];
+            if (i == 3) snprintf(lb, sizeof lb, TR("下载队列  (进行中 %d / 共 %d)", "Download queue  (%d active, %d total)"), act, djob_n);
+            else snprintf(lb, sizeof lb, "%s", ds_items[i]);
             draw_text(F_L, lb, x + S(20), y + S(16), w - S(40), 0, i == ds_sel ? WHITE : GRAY);
             if (i == ds_sel) glow_rect(x - S(8), y, w + S(16), rowh - S(10));
         }
         char us[200]; int ust = 0; dl_update_status(us, sizeof us, &ust);
         int yb = top + S(8) + DS_NITEMS * rowh + S(6);
-        draw_text(F_S, "MP3 320 kbps with tags and cover art \xE2\x86\x92 Music/Downloads.  Wi-Fi must be on.", x + S(20), yb, w - S(40), 0, DIM);
+        draw_text(F_S, TR("下载为带标签与封面的 320 kbps MP3 \xE2\x86\x92 Music/Downloads（需开启 Wi-Fi）",
+                          "MP3 320 kbps with tags and cover art \xE2\x86\x92 Music/Downloads.  Wi-Fi must be on."),
+                  x + S(20), yb, w - S(40), 0, DIM);
         if (ust) draw_text(F_S, us, x + S(20), yb + S(30), w - S(40), 0, GRAY);
-        if (!dl_available()) draw_text(F_S, "Downloader files missing: bin/yt-dlp, bin/ffmpeg, bin/qjs (rebuild the package)", x + S(20), yb + S(60), w - S(40), 0, (SDL_Color){ 255, 110, 110, 255 });
-        hint = "A Select   L1/R1 Tabs   MENU Options";
+        if (!dl_available()) draw_text(F_S, TR("缺少下载组件: bin/yt-dlp、bin/ffmpeg、bin/qjs",
+                                               "Downloader files missing: bin/yt-dlp, bin/ffmpeg, bin/qjs (rebuild the package)"),
+                                       x + S(20), yb + S(60), w - S(40), 0, (SDL_Color){ 255, 110, 110, 255 });
+        hint = TR("A 选择   L1/R1 切页   MENU 菜单", "A Select   L1/R1 Tabs   MENU Options");
     } else if (ds == DS_KEYS) {
-        title = "Enter URL or video ID";
+        title = TR("输入链接或视频 ID", "Enter URL or video ID");
         int kw = S(86), kh = S(74), x0 = (W - 10 * kw) / 2;
         kbd_box(&urlkb, x0, top + S(24), 10 * kw, S(60), 1, "https://music.youtube.com/watch?v=...");
-        kbd_draw(&urlkb, x0, top + S(110), kw, kh, 1, "OK", "Back");
-        hint = "A Type   B Delete   X Space   Y Layer   L1/R1 Cursor   L2 Exit   START OK";
+        kbd_draw(&urlkb, x0, top + S(110), kw, kh, 1, TR("确定", "OK"), TR("返回", "Back"));
+        hint = TR("A 输入   B 退格   X 空格   Y 切换键盘   L1/R1 光标   L2 退出   START 确定",
+                  "A Type   B Delete   X Space   Y Layer   L1/R1 Cursor   L2 Exit   START OK");
     } else if (ds == DS_SEARCH) {
-        title = "Search YouTube Music";
-        if (dres_n) snprintf(rt, sizeof rt, "%d results", dres_n);
+        title = TR("搜索 YouTube Music", "Search YouTube Music");
+        if (dres_n) snprintf(rt, sizeof rt, TR("%d 条结果", "%d results"), dres_n);
         if (dprev_state == 1 && dres_state == 2 && dres_n) { dfocus = 1; dsel = 0; drow = 0; }   /* results just arrived */
         dprev_state = dres_state;
         int lw = W / 2, bot = H - S(40);
-        kbd_box(&dlkb, S(16), top + S(14), lw - S(32), S(56), dfocus == 0, "Song or artist");
+        kbd_box(&dlkb, S(16), top + S(14), lw - S(32), S(56), dfocus == 0, TR("歌曲名或艺人", "Song or artist"));
         int kw = (lw - S(32)) / 10, kh = S(78);
-        kbd_draw(&dlkb, S(16), top + S(86), kw, kh, dfocus == 0, "Search", "Back");
+        kbd_draw(&dlkb, S(16), top + S(86), kw, kh, dfocus == 0, TR("搜索", "Search"), TR("返回", "Back"));
         fill(lw, top + S(10), 1, bot - top - S(20), gr, gg, gb, 70);
         int gx0 = lw + S(10), gw = W - gx0 - S(16), gtop = top + S(10), rh = S(72), vr = (bot - gtop) / rh;
         int cx0 = gx0 + gw / 2;
-        if (dres_state == 1) draw_text(F_M, "Searching...", cx0, H / 2 - S(20), 0, 1, WHITE);
-        else if (dres_state == 3 && !dres_n) { draw_text(F_M, "No results", cx0, H / 2 - S(40), 0, 1, WHITE); draw_text(F_S, "Check Wi-Fi, or run \"Update downloader\"", cx0, H / 2, gw - S(20), 1, GRAY); }
-        else if (!dres_n) draw_text(F_S, "Type a song or artist, then press START", cx0, H / 2 - S(10), gw - S(20), 1, DIM);
+        if (dres_state == 1) draw_text(F_M, TR("搜索中...", "Searching..."), cx0, H / 2 - S(20), 0, 1, WHITE);
+        else if (dres_state == 3 && !dres_n) {
+            draw_text(F_M, TR("无搜索结果", "No results"), cx0, H / 2 - S(40), 0, 1, WHITE);
+            draw_text(F_S, TR("请检查 Wi-Fi 或尝试「更新下载器」", "Check Wi-Fi, or run \"Update downloader\""), cx0, H / 2, gw - S(20), 1, GRAY);
+        }
+        else if (!dres_n) draw_text(F_S, TR("输入歌名或艺人，按 START 开始搜索", "Type a song or artist, then press START"), cx0, H / 2 - S(10), gw - S(20), 1, DIM);
         else {
             if (dsel >= dres_n) dsel = dres_n - 1;
             if (dsel < drow) drow = dsel;
@@ -1643,19 +1710,22 @@ static void draw_dl(void) {
                 if (sel) glow_rect(gx0, y, gw, rh - S(6));
             }
         }
-        hint = dfocus == 0 ? "A Type   B Delete   X Space   Y Layer   L1/R1 Cursor   L2 Exit   START Search"
-                           : "A Download   X Download all   Y Queue   B / Left Keyboard";
+        hint = dfocus == 0
+            ? TR("A 输入   B 退格   X 空格   Y 切换键盘   L1/R1 光标   L2 退出   START 搜索",
+                 "A Type   B Delete   X Space   Y Layer   L1/R1 Cursor   L2 Exit   START Search")
+            : TR("A 下载   X 全部下载   Y 查看队列   B / 左 回到键盘",
+                 "A Download   X Download all   Y Queue   B / Left Keyboard");
     } else {
-        title = "Download queue"; snprintf(rt, sizeof rt, "%d total", djob_n);
-        if (djob_n == 0) draw_text(F_M, "Nothing queued yet", W / 2, H / 2 - S(20), 0, 1, GRAY);
+        title = TR("下载队列", "Download queue"); snprintf(rt, sizeof rt, TR("共 %d 项", "%d total"), djob_n);
+        if (djob_n == 0) draw_text(F_M, TR("暂无下载任务", "Nothing queued yet"), W / 2, H / 2 - S(20), 0, 1, GRAY);
         else {
             if (ds_sel < ds_top) ds_top = ds_sel;
             if (ds_sel >= ds_top + vis) ds_top = ds_sel - vis + 1;
             for (int i = ds_top; i < djob_n && i < ds_top + vis; i++) {
                 int y = top + S(8) + (i - ds_top) * rowh; char sb[220];
-                static const char *sname[4] = { "Queued", "", "Done", "Failed" };
+                const char *sname[4] = { TR("排队中", "Queued"), "", TR("已完成", "Done"), TR("失败", "Failed") };
                 if (djob[i].state == 1) snprintf(sb, sizeof sb, "%d%%  %s", djob[i].pct, djob[i].msg);
-                else if (djob[i].state == 0) snprintf(sb, sizeof sb, "Queued");
+                else if (djob[i].state == 0) snprintf(sb, sizeof sb, "%s", sname[0]);
                 else snprintf(sb, sizeof sb, "%s: %s", sname[djob[i].state], djob[i].msg);
                 draw_text(F_L, djob[i].label, x + S(20), y + S(2), w - S(40), 0, i == ds_sel ? WHITE : GRAY);
                 draw_text(F_S, sb, x + S(20), y + S(40), w - S(40), 0, djob[i].state == 3 ? (SDL_Color){ 255, 110, 110, 255 } : djob[i].state == 2 ? ACCENT : DIM);
@@ -1663,7 +1733,7 @@ static void draw_dl(void) {
                 if (i == ds_sel) glow_rect(x - S(8), y - S(2), w + S(16), rowh - S(8));
             }
         }
-        hint = "B Back";
+        hint = TR("B 返回", "B Back");
     }
     if (dl_flash[0]) draw_text(F_M, dl_flash, W / 2, H - S(84), W - S(80), 1, ACCENT);
     draw_footer(hint);
@@ -1693,17 +1763,17 @@ static void draw_search(void) {
     anim = 0; glow_target(pick_color((sfocus == 1 && snres) ? th_color(sres[ssel]) : 0x00DCFF)); glow_step();
     fill(0, 0, W, H, bgr, bgg, bgb, 255);
     int top = S(60), bot = H - S(40), lw = W / 2;
-    kbd_box(&skb, S(16), top + S(14), lw - S(32), S(56), sfocus == 0, "Search your songs");
+    kbd_box(&skb, S(16), top + S(14), lw - S(32), S(56), sfocus == 0, TR("搜索本地歌曲", "Search your songs"));
     int kw = (lw - S(32)) / 10, kh = S(78);
-    kbd_draw(&skb, S(16), top + S(86), kw, kh, sfocus == 0, "Clear", "Close");
+    kbd_draw(&skb, S(16), top + S(86), kw, kh, sfocus == 0, TR("清空", "Clear"), TR("关闭", "Close"));
     fill(lw, top + S(10), 1, bot - top - S(20), (int)gcol[0], (int)gcol[1], (int)gcol[2], 70);
 
     /* right half: results, 2 columns x 3 rows (3 rows fit the height; 4 would shrink the art too far) */
     int gx0 = lw + S(10), cw = (W - gx0 - S(10)) / 2, gtop = top + S(10), ch = (bot - gtop - S(6)) / 3;
     int T = ch - S(58) - S(10); if (T > cw - S(28)) T = cw - S(28);
     int Ts = T * 112 / 100;
-    if (!skb.text[0]) draw_text(F_M, "Type to search your library", gx0 + (W - gx0) / 2, H / 2 - S(20), W - gx0 - S(30), 1, DIM);
-    else if (snres == 0) draw_text(F_M, "No matches", gx0 + (W - gx0) / 2, H / 2 - S(20), W - gx0 - S(30), 1, DIM);
+    if (!skb.text[0]) draw_text(F_M, TR("输入关键词搜索曲库", "Type to search your library"), gx0 + (W - gx0) / 2, H / 2 - S(20), W - gx0 - S(30), 1, DIM);
+    else if (snres == 0) draw_text(F_M, TR("无匹配歌曲", "No matches"), gx0 + (W - gx0) / 2, H / 2 - S(20), W - gx0 - S(30), 1, DIM);
     else {
         int sr = ssel / 2;
         if (sr < srow) srow = sr;
@@ -1730,119 +1800,570 @@ static void draw_search(void) {
             draw_text(F_S, g_songs[ss].artist, sx, sy + T + S(32), T, 0, GRAY);
         }
     }
-    char rt[48] = ""; if (skb.text[0]) snprintf(rt, sizeof rt, "%d%s result%s", snres, snres >= 400 ? "+" : "", snres == 1 ? "" : "s");
-    draw_footer(sfocus == 0 ? "A Type   B Delete   X Space   Y Layer   L1/R1 Cursor   L2 Exit   START Results" : "A Play   B / Left  Keyboard   MENU Options");
-    draw_title_header("Search songs", rt);
+    char rt[48] = "";
+    if (skb.text[0]) {
+        if (g_ui_lang == LANG_ZH) snprintf(rt, sizeof rt, "%d%s 条结果", snres, snres >= 400 ? "+" : "");
+        else snprintf(rt, sizeof rt, "%d%s result%s", snres, snres >= 400 ? "+" : "", snres == 1 ? "" : "s");
+    }
+    draw_footer(sfocus == 0
+        ? TR("A 输入   B 退格   X 空格   Y 切换键盘   L1/R1 光标   L2 退出   START 查看结果",
+             "A Type   B Delete   X Space   Y Layer   L1/R1 Cursor   L2 Exit   START Results")
+        : TR("A 播放   B / 左 回到键盘   MENU 菜单",
+             "A Play   B / Left  Keyboard   MENU Options"));
+    draw_title_header(TR("搜索本地歌曲", "Search songs"), rt);
+}
+
+static const SDL_Color COL_BLUE   = { 100, 175, 255, 255 };
+static const SDL_Color COL_ERR    = { 255, 100, 100, 255 };
+
+static void draw_card_frame(int x, int y, int w, int h, int rad, int sel,
+                            int br, int bg_, int bb, int ar, int ag, int ab) {
+    fill_round(x, y, w, h, rad, br, bg_, bb, 255);
+    if (sel) {
+        fill_round(x + S(3), y + S(6), S(5), h - S(12), S(2), ar, ag, ab, 255);
+        SDL_SetRenderDrawColor(ren, ar, ag, ab, 230);
+        SDL_Rect r = { x, y, w, h };
+        SDL_RenderDrawRect(ren, &r);
+    }
+}
+
+static void apply_usb_audio_route(int force_pause) {
+    UsbLinkState ust;
+    usbaudio_link_get_state(&ust);
+    EngineAudioConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    if (g_usb_cfg.enabled && ust.daemon_alive && ust.connected && ust.card_index >= 1) {
+        cfg.use_usb = 1;
+        cfg.card_index = ust.card_index;
+        cfg.hi_res_32bit = g_usb_cfg.hi_res_32bit;
+        cfg.native_rate = g_usb_cfg.native_rate;
+        int nr = ust.num_supported_rates;
+        if (nr > ENGINE_MAX_USB_RATES) nr = ENGINE_MAX_USB_RATES;
+        cfg.num_supported_rates = nr;
+        for (int i = 0; i < nr; i++) cfg.supported_rates[i] = ust.supported_rates[i];
+    }
+    engine_reconfigure_audio(&cfg, force_pause);
+}
+
+static void set_dim_mode_with_eq(int on) {
+    int was_dim = platform_is_dim_mode();
+    platform_set_dim_mode(on);
+    if (on && !was_dim) {
+        if (g_usb_cfg.dim_eq_preset != USB_DIM_EQ_NONE && usbaudio_link_is_eq_ready(&g_usb_cfg)) {
+            const char *target_id = usbaudio_link_dim_eq_preset_id(g_usb_cfg.dim_eq_preset);
+            if (target_id) {
+                UsbLinkState ust;
+                usbaudio_link_get_state(&ust);
+                snprintf(g_dim_eq_saved_id, sizeof(g_dim_eq_saved_id), "%s", ust.active_preset_id);
+                if (usbaudio_link_select_preset_by_id(target_id) != 0) {
+                    g_dim_eq_saved_id[0] = '\0';
+                }
+            }
+        }
+    } else if (!on && was_dim) {
+        if (usbaudio_link_daemon_alive() && g_dim_eq_saved_id[0]) {
+            usbaudio_link_select_preset_by_id(g_dim_eq_saved_id);
+        }
+        g_dim_eq_saved_id[0] = '\0';
+    }
+}
+
+static void draw_usb_audio(void) {
+    int bgr, bgg, bgb, cr, cg, cb, sr_, sg_, sb_;
+    theme_rgb(0, 12, 14, 20, &bgr, &bgg, &bgb);
+    theme_rgb(1, 24, 28, 38, &cr, &cg, &cb);
+    sr_ = cr + 26 > 255 ? 255 : cr + 26;
+    sg_ = cg + 28 > 255 ? 255 : cg + 28;
+    sb_ = cb + 36 > 255 ? 255 : cb + 36;
+    int ar = (int)gcol[0], ag = (int)gcol[1], ab = (int)gcol[2];
+    if (ar + ag + ab < 80) { ar = ACCENT.r; ag = ACCENT.g; ab = ACCENT.b; }
+
+    anim = 0; glow_target(pick_color(0x00DCFF)); glow_step();
+    fill(0, 0, W, H, bgr, bgg, bgb, 255);
+
+    UsbLinkState ust;
+    usbaudio_link_get_state(&ust);
+    EngineAudioInfo ainfo;
+    engine_get_audio_info(&ainfo);
+
+    /* Top overview card (y = 72..188) */
+    fill_round(S(28), S(72), W - S(56), S(116), S(14), cr, cg, cb, 255);
+    SDL_SetRenderDrawColor(ren, (ust.daemon_alive && ust.connected) ? ar : 100,
+                           (ust.daemon_alive && ust.connected) ? ag : 100,
+                           (ust.daemon_alive && ust.connected) ? ab : 115, 220);
+    SDL_Rect ob = { S(28), S(72), W - S(56), S(116) };
+    SDL_RenderDrawRect(ren, &ob);
+
+    char line1[200], line2[200], line3[200];
+    if (ainfo.playing_valid) {
+        char sr_s[24], bits_s[24] = "", ch_s[16] = "", br_s[32] = "";
+        fmt_rate_khz(ainfo.src_sample_rate, sr_s, sizeof(sr_s));
+        if (ainfo.src_bit_depth > 0) snprintf(bits_s, sizeof(bits_s), " \xC2\xB7 %d-bit", ainfo.src_bit_depth);
+        if (ainfo.src_channels > 0)  snprintf(ch_s, sizeof(ch_s), " \xC2\xB7 %dch", ainfo.src_channels);
+        if (ainfo.src_bitrate_kbps > 0) snprintf(br_s, sizeof(br_s), " \xC2\xB7 %d kbps", ainfo.src_bitrate_kbps);
+        const char *codec = ainfo.src_codec[0] ? ainfo.src_codec : "AUDIO";
+        snprintf(line1, sizeof(line1), TR("当前播放文件: %s \xC2\xB7 %s%s%s%s", "Source: %s \xC2\xB7 %s%s%s%s"),
+                 codec, sr_s, bits_s, ch_s, br_s);
+    } else {
+        snprintf(line1, sizeof(line1), "%s", TR("当前播放文件: 未在播放", "Source: Idle"));
+    }
+
+    const char *fmt_s = ainfo.is_float ? "32-bit Float" : (ainfo.bit_depth == 32 ? "32-bit PCM" : "16-bit PCM");
+    const char *eq_s = (ust.daemon_alive && ust.eq_enabled) ? ust.active_preset_name : TR("已旁路", "Bypass");
+    char out_sr_s[24];
+    fmt_rate_khz(ainfo.sample_rate, out_sr_s, sizeof(out_sr_s));
+    if (ainfo.using_usb) {
+        snprintf(line2, sizeof(line2), TR("输出链路: %s \xC2\xB7 %s %s \xC2\xB7 EQ: %s",
+                                          "Output: %s \xC2\xB7 %s %s \xC2\xB7 EQ: %s"),
+                 fmt_s, out_sr_s, g_usb_cfg.native_rate ? TR("原生直通", "Native") : TR("固定", "Fixed"), eq_s);
+    } else {
+        snprintf(line2, sizeof(line2), TR("输出链路: %s \xC2\xB7 %s \xC2\xB7 内置扬声器",
+                                          "Output: %s \xC2\xB7 %s \xC2\xB7 Built-in Speaker"), fmt_s, out_sr_s);
+    }
+
+    if (ust.daemon_alive && ust.connected && ust.card_index >= 1) {
+        if (ust.sw_vol_fallback) {
+            snprintf(line3, sizeof(line3), TR("守护 PID %d \xC2\xB7 %s \xC2\xB7 card %d %.40s \xC2\xB7 软件音量",
+                                              "Daemon PID %d \xC2\xB7 %s \xC2\xB7 card %d %.40s \xC2\xB7 SW Vol"),
+                     ust.daemon_pid, (ust.eq_plugin_installed && ust.asound_hooked) ? TR("EQ已挂载", "EQ Ready") : TR("EQ未挂载", "No EQ"),
+                     ust.card_index, ust.card_name[0] ? ust.card_name : "USB Audio");
+        } else {
+            snprintf(line3, sizeof(line3), TR("守护 PID %d \xC2\xB7 %s \xC2\xB7 card %d %.40s \xC2\xB7 %.1f dB",
+                                              "Daemon PID %d \xC2\xB7 %s \xC2\xB7 card %d %.40s \xC2\xB7 %.1f dB"),
+                     ust.daemon_pid, (ust.eq_plugin_installed && ust.asound_hooked) ? TR("EQ已挂载", "EQ Ready") : TR("EQ未挂载", "No EQ"),
+                     ust.card_index, ust.card_name[0] ? ust.card_name : "USB Audio", ust.db_cur);
+        }
+    } else if (ust.daemon_alive) {
+        snprintf(line3, sizeof(line3), TR("守护 PID %d \xC2\xB7 %s \xC2\xB7 等待插入 Type-C 音频设备",
+                                          "Daemon PID %d \xC2\xB7 %s \xC2\xB7 Waiting for USB DAC"),
+                 ust.daemon_pid, (ust.eq_plugin_installed && ust.asound_hooked) ? TR("EQ已挂载", "EQ Ready") : TR("EQ未挂载", "No EQ"));
+    } else {
+        snprintf(line3, sizeof(line3), "%s", TR("守护进程未运行 (按 A 立即启动 UsbAudio 后台服务)",
+                                                "Daemon not running (Press A to launch UsbAudio)"));
+    }
+
+    draw_text(F_M, line1, S(48), S(80),  W - S(96), 0, ainfo.playing_valid ? ACCENT : GRAY);
+    draw_text(F_S, line2, S(48), S(118), W - S(96), 0, ainfo.using_usb ? COL_BLUE : WHITE);
+    draw_text(F_S, line3, S(48), S(150), W - S(96), 0, ust.daemon_alive ? GRAY : COL_ERR);
+
+    const char *names[USB_OPT_COUNT] = {
+        TR("USB DAC 硬件详情", "USB DAC Hardware Details"),
+        TR("启用 USB 音频联动", "Enable USB Audio Link"),
+        TR("高位深音频管线", "Hi-Res Audio Pipeline"),
+        TR("USB 采样率策略", "USB Sample Rate Policy"),
+        TR("热插拔自动响应", "Hotplug Auto Action"),
+        TR("当前 USB EQ 开关", "Global USB EQ"),
+        TR("当前 EQ 预设", "Active EQ Preset"),
+        TR("暗夜模式自动切 EQ", "Dim Mode Auto EQ")
+    };
+    char vals[USB_OPT_COUNT][96];
+    if (ust.daemon_alive && ust.connected && ust.card_index >= 1) {
+        snprintf(vals[0], sizeof(vals[0]), TR("%.26s \xC2\xB7 查看位深与采样率 \xE2\x80\xBA", "%.26s \xC2\xB7 View Formats \xE2\x80\xBA"),
+                 ust.card_name[0] ? ust.card_name : "USB DAC");
+    } else {
+        snprintf(vals[0], sizeof(vals[0]), "%s", TR("未接入外部 USB DAC", "No USB DAC Connected"));
+    }
+    snprintf(vals[1], sizeof(vals[1]), "%s", g_usb_cfg.enabled ? TR("开", "On") : TR("关", "Off"));
+    snprintf(vals[2], sizeof(vals[2]), "%s", g_usb_cfg.hi_res_32bit ? TR("32-bit 浮点直通", "32-bit Float") : TR("标准 16-bit", "Standard 16-bit"));
+    snprintf(vals[3], sizeof(vals[3]), "%s", g_usb_cfg.native_rate ? TR("原生自适应直通", "Native Adaptive") : TR("固定 44.1 kHz", "Fixed 44.1 kHz"));
+    snprintf(vals[4], sizeof(vals[4]), "%s", usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
+    snprintf(vals[5], sizeof(vals[5]), "%s", ust.eq_enabled ? TR("开启", "On") : TR("直通关闭 (Bypass)", "Bypass"));
+    snprintf(vals[6], sizeof(vals[6]), "%s", ust.active_preset_name[0] ? ust.active_preset_name : TR("平直原声 (Flat)", "Flat"));
+    snprintf(vals[7], sizeof(vals[7]), "%s", usbaudio_link_dim_eq_label(g_usb_cfg.dim_eq_preset));
+
+    int accent_flags[USB_OPT_COUNT] = {
+        (ust.daemon_alive && ust.connected), g_usb_cfg.enabled, g_usb_cfg.hi_res_32bit,
+        g_usb_cfg.native_rate, g_usb_cfg.hotplug_mode != USB_HOTPLUG_MODE_OFF,
+        ust.eq_enabled, ust.active_preset_idx > 0, g_usb_cfg.dim_eq_preset != USB_DIM_EQ_NONE
+    };
+    int fh_m = fonts[F_M] ? TTF_FontHeight(fonts[F_M]) : S(30);
+    for (int i = 0; i < USB_OPT_COUNT; i++) {
+        int ry = S(202) + i * S(62);
+        int sel = (i == g_usb_sel);
+        draw_card_frame(S(28), ry, W - S(56), S(54), S(10), sel,
+                        sel ? sr_ : cr, sel ? sg_ : cg, sel ? sb_ : cb, ar, ag, ab);
+        draw_text(F_M, names[i], S(52), ry + (S(54) - fh_m) / 2, S(340), 0, sel ? WHITE : GRAY);
+        draw_text(F_M, vals[i], W - S(52), ry + (S(54) - fh_m) / 2, S(540), 2,
+                  sel ? WHITE : (accent_flags[i] ? ACCENT : DIM));
+    }
+
+    draw_footer(TR("上下 选择   左右 / A 切换或查看详情   B 返回", "Up/Down Select   Left/Right/A Toggle   B Back"));
+    draw_title_header(TR("USB 音频联动设置", "USB Audio Link"), "");
+}
+
+static void draw_usb_dac_detail(void) {
+    int bgr, bgg, bgb, cr, cg, cb;
+    theme_rgb(0, 12, 14, 20, &bgr, &bgg, &bgb);
+    theme_rgb(1, 24, 28, 38, &cr, &cg, &cb);
+    anim = 0; glow_target(pick_color(0x00DCFF)); glow_step();
+    fill(0, 0, W, H, bgr, bgg, bgb, 255);
+
+    if (!g_dac_detail.valid) {
+        fill_round(S(28), S(120), W - S(56), S(120), S(14), cr, cg, cb, 255);
+        draw_text(F_L, TR("未检测到外部 USB DAC 设备", "No External USB DAC Detected"), W / 2, S(162), W - S(96), 1, GRAY);
+        draw_footer(TR("B 返回", "B Back"));
+        draw_title_header(TR("USB DAC 硬件详情", "USB DAC Details"), "");
+        return;
+    }
+
+    fill_round(S(28), S(72), W - S(56), S(142), S(14), cr, cg, cb, 255);
+    char h1[160], h1r[64], h2[180], h3[180];
+    snprintf(h1, sizeof(h1), TR("设备: %s", "Device: %s"), g_dac_detail.card_name[0] ? g_dac_detail.card_name : "USB Audio DAC");
+    if (g_dac_detail.usbid[0]) snprintf(h1r, sizeof(h1r), "card %d \xC2\xB7 USB %s", g_dac_detail.card_index, g_dac_detail.usbid);
+    else snprintf(h1r, sizeof(h1r), "card %d", g_dac_detail.card_index);
+    if (g_dac_detail.sw_vol_fallback) {
+        snprintf(h2, sizeof(h2), TR("音量控制: 软件音量降级 (无硬件混音器) \xC2\xB7 当前 %.1f dB",
+                                    "Volume: Software Fallback \xC2\xB7 %.1f dB"), g_dac_detail.db_cur);
+    } else {
+        snprintf(h2, sizeof(h2), TR("硬件混音器: %s \xC2\xB7 当前 %.1f dB (%.1f ~ %.1f dB)",
+                                    "HW Mixer: %s \xC2\xB7 %.1f dB (%.1f ~ %.1f dB)"),
+                 g_dac_detail.mixer_name[0] ? g_dac_detail.mixer_name : "PCM",
+                 g_dac_detail.db_cur, g_dac_detail.db_min, g_dac_detail.db_max);
+    }
+    if (g_dac_detail.hw_active) {
+        char hw_sr[24];
+        fmt_rate_khz(g_dac_detail.hw_rate, hw_sr, sizeof(hw_sr));
+        snprintf(h3, sizeof(h3), TR("当前实时硬件链路 (hw_params): %s \xC2\xB7 %s \xC2\xB7 %d 声道",
+                                    "Live hw_params: %s \xC2\xB7 %s \xC2\xB7 %dch"),
+                 g_dac_detail.hw_format[0] ? g_dac_detail.hw_format : "--", hw_sr, g_dac_detail.hw_channels);
+    } else {
+        snprintf(h3, sizeof(h3), "%s", TR("当前实时硬件链路 (hw_params): 空闲 (未在播放)", "Live hw_params: Idle"));
+    }
+
+    draw_text(F_M, h1,  S(48), S(82),  S(660), 0, WHITE);
+    draw_text(F_S, h1r, W - S(48), S(86), S(240), 2, ACCENT);
+    draw_text(F_S, h2,  S(48), S(120), W - S(96), 0, GRAY);
+    draw_text(F_S, h3,  S(48), S(150), W - S(96), 0, g_dac_detail.hw_active ? COL_BLUE : DIM);
+
+    UsbLinkState ust;
+    usbaudio_link_get_state(&ust);
+    char all_sr[220];
+    snprintf(all_sr, sizeof(all_sr), "%s", TR("支持采样率汇总: ", "Supported Rates: "));
+    if (ust.num_supported_rates > 0) {
+        for (int i = 0; i < ust.num_supported_rates; i++) {
+            char tk[24]; fmt_rate_khz(ust.supported_rates[i], tk, sizeof(tk));
+            if (i > 0) strncat(all_sr, " / ", sizeof(all_sr) - strlen(all_sr) - 1);
+            strncat(all_sr, tk, sizeof(all_sr) - strlen(all_sr) - 1);
+        }
+    } else {
+        strncat(all_sr, TR("未上报", "N/A"), sizeof(all_sr) - strlen(all_sr) - 1);
+    }
+    draw_text(F_S, all_sr, S(48), S(180), W - S(96), 0, ACCENT);
+
+    char sec[96];
+    snprintf(sec, sizeof(sec), TR("支持的全部播放格式与采样率 (共 %d 组 Altset)", "Supported Playback Formats (%d Altsets)"),
+             g_dac_detail.num_altsets);
+    draw_text(F_S, sec, S(32), S(224), W - S(64), 0, GRAY);
+
+    const int vis = 4;
+    if (g_dac_detail.num_altsets == 0) {
+        fill_round(S(28), S(258), W - S(56), S(80), S(12), cr, cg, cb, 255);
+        draw_text(F_M, TR("未能从 /proc/asound/cardN/stream0 解析到 Altset 信息", "No Altset info in stream0"),
+                  W / 2, S(284), W - S(96), 1, DIM);
+    } else {
+        for (int r = 0; r < vis; r++) {
+            int idx = g_dac_detail_scroll + r;
+            if (idx >= g_dac_detail.num_altsets) break;
+            const UsbDacAltset *a = &g_dac_detail.altsets[idx];
+            int cy = S(258) + r * S(112);
+            fill_round(S(28), cy, W - S(56), S(102), S(12), cr, cg, cb, 255);
+            char title[128], br_range[96] = "";
+            int ch = (a->channels > 0) ? a->channels : 2;
+            if (a->bit_depth > 0) {
+                snprintf(title, sizeof(title), "Altset #%d  \xC2\xB7  %s (%d-bit)  \xC2\xB7  %dch",
+                         a->altset_id, a->format[0] ? a->format : "PCM", a->bit_depth, ch);
+            } else {
+                snprintf(title, sizeof(title), "Altset #%d  \xC2\xB7  %s  \xC2\xB7  %dch",
+                         a->altset_id, a->format[0] ? a->format : "PCM", ch);
+            }
+            if (a->bit_depth > 0 && a->num_rates > 0) {
+                long lo_kbps = (long)a->rates[0] * a->bit_depth * ch / 1000;
+                long hi_kbps = (long)a->rates[a->num_rates - 1] * a->bit_depth * ch / 1000;
+                if (lo_kbps == hi_kbps) snprintf(br_range, sizeof(br_range), "PCM %ld kbps", hi_kbps);
+                else snprintf(br_range, sizeof(br_range), "PCM %ld ~ %ld kbps", lo_kbps, hi_kbps);
+            }
+            char rates_line[220];
+            snprintf(rates_line, sizeof(rates_line), "%s", TR("采样率: ", "Rates: "));
+            for (int i = 0; i < a->num_rates; i++) {
+                char tk[24]; fmt_rate_khz(a->rates[i], tk, sizeof(tk));
+                if (i > 0) strncat(rates_line, ", ", sizeof(rates_line) - strlen(rates_line) - 1);
+                strncat(rates_line, tk, sizeof(rates_line) - strlen(rates_line) - 1);
+            }
+            draw_text(F_M, title, S(46), cy + S(12), S(560), 0, WHITE);
+            draw_text(F_S, br_range, W - S(46), cy + S(16), S(320), 2, ACCENT);
+            draw_text(F_S, rates_line, S(46), cy + S(56), W - S(96), 0, COL_BLUE);
+        }
+    }
+    draw_footer(TR("上下 滚动   A 刷新硬件状态   B 返回", "Up/Down Scroll   A Refresh   B Back"));
+    draw_title_header(TR("USB DAC 硬件详情", "USB DAC Details"), "");
+}
+
+static void draw_poweroff_modal(void) {
+    fill(0, 0, W, H, 0, 0, 0, 185);
+    int mw = S(640), mh = S(280), mx = (W - mw) / 2, my = (H - mh) / 2;
+    int mr, mg, mb, cr, cg, cb;
+    theme_rgb(1, 20, 22, 30, &mr, &mg, &mb);
+    cr = mr + 16 > 255 ? 255 : mr + 16;
+    cg = mg + 16 > 255 ? 255 : mg + 16;
+    cb = mb + 22 > 255 ? 255 : mb + 22;
+    fill_round(mx, my, mw, mh, S(16), mr, mg, mb, 250);
+    SDL_SetRenderDrawColor(ren, COL_ERR.r, COL_ERR.g, COL_ERR.b, 255);
+    SDL_Rect fr = { mx, my, mw, mh }; SDL_RenderDrawRect(ren, &fr);
+
+    draw_text(F_L, TR("确认关机", "Confirm Power Off"), W / 2, my + S(20), mw - S(48), 1, WHITE);
+    draw_text_wrap(F_S, TR("长按电源键触发关机。确认后将保存当前续播进度并安全关闭设备。",
+                           "Long-press power button detected. Save playback progress and power off?"),
+                   mx + S(36), my + S(74), mw - S(72), S(60), GRAY);
+
+    const char *btns[2] = { TR("取消", "Cancel"), TR("保存进度并关机", "Save & Power Off") };
+    int fh_m = fonts[F_M] ? TTF_FontHeight(fonts[F_M]) : S(30);
+    for (int i = 0; i < 2; i++) {
+        int iy = my + S(146) + i * S(58);
+        int sel = (i == g_poweroff_sel);
+        int danger = (i == 1);
+        draw_card_frame(mx + S(32), iy, mw - S(64), S(48), S(10), sel,
+                        sel ? (danger ? 110 : cr + 28) : cr,
+                        sel ? (danger ? 34  : cg + 28) : cg,
+                        sel ? (danger ? 38  : cb + 36) : cb,
+                        danger ? COL_ERR.r : (int)gcol[0],
+                        danger ? COL_ERR.g : (int)gcol[1],
+                        danger ? COL_ERR.b : (int)gcol[2]);
+        draw_text(F_M, btns[i], W / 2, iy + (S(48) - fh_m) / 2, mw - S(96), 1,
+                  danger ? (sel ? WHITE : COL_ERR) : (sel ? WHITE : GRAY));
+    }
 }
 
 static void draw_menu(void) {
-    static const char *names[] = { "Resume", "Keep playing in background", "Turn screen off", "Quit" };
     fill(0, 0, W, H, 0, 0, 0, 170);
     if (theme_open) {
         int rows = nthemes < 8 ? nthemes : 8;
         int bw = S(640), bh = S(110) + rows * S(52), bx = (W - bw) / 2, by = (H - bh) / 2;
-        { int mr, mg, mb; theme_rgb(1, 20, 20, 26, &mr, &mg, &mb); fill(bx, by, bw, bh, mr, mg, mb, 250); }
+        { int mr, mg, mb; theme_rgb(1, 20, 20, 26, &mr, &mg, &mb); fill_round(bx, by, bw, bh, S(14), mr, mg, mb, 250); }
         SDL_SetRenderDrawColor(ren, (int)gcol[0], (int)gcol[1], (int)gcol[2], 255);
         SDL_Rect fr = { bx, by, bw, bh }; SDL_RenderDrawRect(ren, &fr);
-        draw_text(F_L, "Theme", W / 2, by + S(12), 0, 1, WHITE);
+        draw_text(F_L, TR("主题配色", "Theme"), W / 2, by + S(12), 0, 1, WHITE);
         for (int k = 0; k < rows; k++) {
             int i = theme_top + k, y = by + S(66) + k * S(52);
-            if (i == theme_sel) fill(bx + S(16), y, bw - S(32), S(46), 60, 60, 80, 255);
+            if (i == theme_sel) fill_round(bx + S(16), y, bw - S(32), S(46), S(8), 60, 60, 80, 255);
             uint32_t c = themes[i].color;
             if (c) { fill_round(bx + S(34), y + S(8), S(30), S(30), S(8), (c >> 16) & 255, (c >> 8) & 255, c & 255, 255);
                      if (themes[i].has_c2) { uint32_t c2 = themes[i].color2; fill_round(bx + S(46), y + S(20), S(18), S(18), S(6), (c2 >> 16) & 255, (c2 >> 8) & 255, c2 & 255, 255); } }
             else { SDL_SetRenderDrawColor(ren, 200, 200, 210, 255); SDL_Rect o = { bx + S(34), y + S(8), S(30), S(30) }; SDL_RenderDrawRect(ren, &o); }
-            draw_text(F_M, themes[i].name, bx + S(84), y + S(8), bw - S(120), 0, i == theme_orig ? ACCENT : WHITE);
+            const char *tname = (i == 0) ? TR("默认 (跟随封面)", "Default") : themes[i].name;
+            draw_text(F_M, tname, bx + S(84), y + S(8), bw - S(120), 0, i == theme_orig ? ACCENT : WHITE);
         }
-        draw_text(F_S, "A Select   B Cancel   (green = current)", W / 2, by + bh - S(34), 0, 1, GRAY);
+        draw_text(F_S, TR("A 选择   B 取消   (绿色 = 当前)", "A Select   B Cancel   (green = current)"), W / 2, by + bh - S(34), 0, 1, GRAY);
         return;
     }
-    if (pick_open) {                                    /* "Add to playlist" picker: row 0 is + New Playlist */
+    if (pick_open) {
         int n = npl + 1, rows = n < 8 ? n : 8;
         int bw = S(640), bh = S(110) + rows * S(52), bx = (W - bw) / 2, by = (H - bh) / 2;
-        { int mr, mg, mb; theme_rgb(1, 20, 20, 26, &mr, &mg, &mb); fill(bx, by, bw, bh, mr, mg, mb, 250); }
+        { int mr, mg, mb; theme_rgb(1, 20, 20, 26, &mr, &mg, &mb); fill_round(bx, by, bw, bh, S(14), mr, mg, mb, 250); }
         SDL_SetRenderDrawColor(ren, (int)gcol[0], (int)gcol[1], (int)gcol[2], 255);
         SDL_Rect fr = { bx, by, bw, bh }; SDL_RenderDrawRect(ren, &fr);
-        draw_text(F_L, "Add to playlist", W / 2, by + S(12), 0, 1, WHITE);
+        draw_text(F_L, TR("添加到歌单", "Add to playlist"), W / 2, by + S(12), 0, 1, WHITE);
         for (int k = 0; k < rows; k++) {
             int i = pick_top + k, y = by + S(66) + k * S(52);
-            if (i == pick_sel) fill(bx + S(16), y, bw - S(32), S(46), 60, 60, 80, 255);
-            if (i == 0) draw_text(F_M, "+  New Playlist", bx + S(34), y + S(8), bw - S(70), 0, ACCENT);
+            if (i == pick_sel) fill_round(bx + S(16), y, bw - S(32), S(46), S(8), 60, 60, 80, 255);
+            if (i == 0) draw_text(F_M, TR("+  新建歌单", "+  New Playlist"), bx + S(34), y + S(8), bw - S(70), 0, ACCENT);
             else { char lb[120]; snprintf(lb, sizeof lb, "%s  (%d)", pls[i - 1].name, pls[i - 1].n); draw_text(F_M, lb, bx + S(34), y + S(8), bw - S(70), 0, WHITE); }
         }
-        draw_text(F_S, "A Add   B Cancel", W / 2, by + bh - S(34), 0, 1, GRAY);
+        draw_text(F_S, TR("A 添加   B 取消", "A Add   B Cancel"), W / 2, by + bh - S(34), 0, 1, GRAY);
         return;
     }
-    const int *ids = set_open ? set_ids : menu_ids; int mn = set_open ? set_n : menu_n, msel = set_open ? set_sel : menu_sel;
-    int extra = (!set_open && usb_dirty) ? S(40) : 0, rowp = mn > 9 ? S(46) : S(58);
-    int bw = S(640), bh = S(90) + mn * rowp + extra, bx = (W - bw) / 2, by = (H - bh) / 2;
-    { int mr, mg, mb; theme_rgb(1, 20, 20, 26, &mr, &mg, &mb); fill(bx, by, bw, bh, mr, mg, mb, 250); }
-    SDL_SetRenderDrawColor(ren, (int)gcol[0], (int)gcol[1], (int)gcol[2], 255);
-    SDL_Rect fr = { bx, by, bw, bh }; SDL_RenderDrawRect(ren, &fr);
-    draw_text(F_L, set_open ? "Settings" : "Options", W / 2, by + S(14), 0, 1, WHITE);
-    for (int i = 0; i < mn; i++) {
-        int y = by + S(74) + i * rowp, id = ids[i];
-        if (i == msel) fill(bx + S(16), y, bw - S(32), rowp - S(8), 60, 60, 80, 255);
-        char tl[80]; const char *label = names[0];
-        if (id == M_THEME) { snprintf(tl, sizeof tl, "Theme: %s", themes[theme_cur].name); label = tl; }
-        else if (id == M_LED) { snprintf(tl, sizeof tl, "LED sync: %s", led_on_cfg ? "On" : "Off"); label = tl; }
-        else if (id == M_EQ) label = "Equalizer";
-        else if (id == M_TAGS) label = "Edit tags";
-        else if (id == M_ADDPL) label = "Add to playlist";
-        else if (id == M_SETTINGS) label = "Settings";
-        else if (id == M_SEARCH) label = "Search songs";
-        else if (id == M_RESCAN) label = "Rescan songs";
-        else if (id == M_USB) label = usb_on ? "USB Mode (Linux Only): ON  (A to stop)" : "USB Mode (Linux Only)";
-        else label = names[id];
-        draw_text(F_M, label, W / 2, y + (rowp - S(34)) / 2, bw - S(60), 1, id == M_USB && usb_on ? ACCENT : WHITE);
+
+    /* KikoeruBrick-style two-column categorized settings panel */
+    int max_rows = (menu_l_n > menu_r_n) ? menu_l_n : menu_r_n;
+    int mw = S(900), rowp = S(54);
+    int extra = usb_dirty ? S(28) : 0;
+    int mh = S(148) + max_rows * rowp + extra;
+    int mx = (W - mw) / 2, my = (H - mh) / 2;
+
+    int mr, mg, mb, cr, cg, cb, sr_, sg_, sb_;
+    theme_rgb(1, 18, 20, 28, &mr, &mg, &mb);
+    cr = mr + 14 > 255 ? 255 : mr + 14;
+    cg = mg + 16 > 255 ? 255 : mg + 16;
+    cb = mb + 22 > 255 ? 255 : mb + 22;
+    sr_ = cr + 26 > 255 ? 255 : cr + 26;
+    sg_ = cg + 28 > 255 ? 255 : cg + 28;
+    sb_ = cb + 36 > 255 ? 255 : cb + 36;
+    int ar = (int)gcol[0], ag = (int)gcol[1], ab = (int)gcol[2];
+    if (ar + ag + ab < 80) { ar = ACCENT.r; ag = ACCENT.g; ab = ACCENT.b; }
+
+    fill_round(mx, my, mw, mh, S(16), mr, mg, mb, 248);
+    SDL_SetRenderDrawColor(ren, ar, ag, ab, 230);
+    SDL_Rect fr = { mx, my, mw, mh }; SDL_RenderDrawRect(ren, &fr);
+    draw_text(F_L, TR("功能与硬件设置", "Menu & Settings"), W / 2, my + S(14), S(400), 1, WHITE);
+
+    int col_w = S(408), lx = mx + S(28), rx = mx + mw - S(28) - col_w;
+    int hdr_y = my + S(62), list_y = my + S(98);
+    draw_text(F_S, TR("播放与曲库", "Playback & Library"), lx + col_w / 2, hdr_y, col_w, 1,
+              menu_col == 0 ? ACCENT : DIM);
+    draw_text(F_S, TR("系统与硬件", "System & Hardware"), rx + col_w / 2, hdr_y, col_w, 1,
+              menu_col == 1 ? COL_BLUE : DIM);
+    fill(mx + mw / 2, hdr_y + S(2), 1, max_rows * rowp + S(24), 56, 64, 84, 255);
+
+    int fh_s = fonts[F_S] ? TTF_FontHeight(fonts[F_S]) : S(24);
+    UsbLinkState ust;
+    usbaudio_link_get_state(&ust);
+
+    for (int col = 0; col < 2; col++) {
+        const int *ids = (col == 0) ? menu_l_ids : menu_r_ids;
+        int cnt = (col == 0) ? menu_l_n : menu_r_n;
+        int cx = (col == 0) ? lx : rx;
+        for (int i = 0; i < cnt; i++) {
+            int iy = list_y + i * rowp;
+            int id = ids[i];
+            int sel = (menu_col == col && i == menu_sel);
+            int accent = 0, danger = 0;
+            char label[96] = "";
+            switch (id) {
+            case M_RESUME: snprintf(label, sizeof(label), "%s", TR("继续浏览", "Resume")); break;
+            case M_BG:     snprintf(label, sizeof(label), "%s", TR("后台继续播放", "Play in Background")); accent = 1; break;
+            case M_EQ:     snprintf(label, sizeof(label), "%s", TR("内置均衡器 (EQ)", "Built-in Equalizer")); break;
+            case M_ADDPL:  snprintf(label, sizeof(label), "%s", TR("添加到歌单", "Add to Playlist")); break;
+            case M_TAGS:   snprintf(label, sizeof(label), "%s", TR("编辑歌曲标签", "Edit Tags")); break;
+            case M_SEARCH: snprintf(label, sizeof(label), "%s", TR("搜索本地歌曲", "Search Songs")); break;
+            case M_RESCAN: snprintf(label, sizeof(label), "%s", TR("重新扫描曲库", "Rescan Library")); accent = usb_dirty; break;
+            case M_THEME: {
+                const char *tn = (theme_cur == 0) ? TR("默认", "Default") : themes[theme_cur].name;
+                snprintf(label, sizeof(label), TR("主题配色: %s", "Theme: %s"), tn);
+                break;
+            }
+            case M_USB_MTP:
+                snprintf(label, sizeof(label), "%s",
+                         usb_on ? TR("USB 传歌 (MTP): 开 (A关闭)", "USB MTP: ON (A Stop)")
+                                : TR("USB 传歌模式 (MTP)", "USB Transfer (MTP)"));
+                accent = usb_on;
+                break;
+            case M_LANG:
+                snprintf(label, sizeof(label), TR("界面语言: %s", "Language: %s"),
+                         g_ui_lang == LANG_ZH ? "简体中文" : "English");
+                break;
+            case M_KEEP_AWAKE:
+                snprintf(label, sizeof(label), "%s",
+                         g_keep_awake_cfg ? TR("防休眠接管: 开", "Keep-Awake: On")
+                                          : TR("防休眠接管: 关", "Keep-Awake: Off"));
+                accent = g_keep_awake_cfg;
+                break;
+            case M_ECO:
+                snprintf(label, sizeof(label), TR("息屏省电: %s", "Screen-Off Eco: %s"),
+                         platform_eco_mode_label(platform_eco_get_mode()));
+                accent = (platform_eco_get_mode() != ECO_MODE_OFF);
+                break;
+            case M_CPU:
+                snprintf(label, sizeof(label), TR("亮屏 CPU: %s", "CPU Mode: %s"),
+                         platform_cpu_mode_label(platform_cpu_get_mode()));
+                accent = (platform_cpu_get_mode() != CPU_MODE_DEFAULT);
+                break;
+            case M_LED:
+                snprintf(label, sizeof(label), TR("氛围灯光: %s", "LED Mode: %s"),
+                         platform_led_mode_label(platform_led_get_mode()));
+                accent = (platform_led_get_mode() != LED_MODE_OFF);
+                break;
+            case M_DIM:
+                snprintf(label, sizeof(label), "%s",
+                         platform_is_dim_mode() ? TR("暗夜模式: 开", "Dim Mode: On")
+                                                : TR("暗夜模式: 关", "Dim Mode: Off"));
+                accent = platform_is_dim_mode();
+                break;
+            case M_USB_AUDIO:
+                if (ust.daemon_alive) {
+                    if (ust.connected && ust.card_name[0]) {
+                        snprintf(label, sizeof(label), TR("USB 音频: %.18s", "USB Audio: %.18s"), ust.card_name);
+                    } else {
+                        snprintf(label, sizeof(label), "%s", TR("USB 音频联动: 待接入", "USB Audio: Waiting"));
+                    }
+                } else {
+                    snprintf(label, sizeof(label), "%s", TR("USB 音频: 未启动 (A启动)", "USB Audio: Stopped (A Start)"));
+                }
+                accent = (ust.daemon_alive && ust.connected && g_usb_cfg.enabled);
+                break;
+            case M_QUIT:
+                snprintf(label, sizeof(label), "%s", TR("退出 Sonata", "Quit Sonata"));
+                danger = 1;
+                break;
+            default: break;
+            }
+            int bd_r = danger ? COL_ERR.r : (col == 0 ? ar : COL_BLUE.r);
+            int bd_g = danger ? COL_ERR.g : (col == 0 ? ag : COL_BLUE.g);
+            int bd_b = danger ? COL_ERR.b : (col == 0 ? ab : COL_BLUE.b);
+            int bg_r = sel ? (danger ? 110 : sr_) : cr;
+            int bg_g = sel ? (danger ? 34  : sg_) : cg;
+            int bg_b = sel ? (danger ? 38  : sb_) : cb;
+            draw_card_frame(cx, iy, col_w, S(46), S(10), sel, bg_r, bg_g, bg_b, bd_r, bd_g, bd_b);
+            SDL_Color tc = danger ? (sel ? WHITE : COL_ERR) : (sel ? WHITE : (accent ? ACCENT : GRAY));
+            draw_text(F_S, label, cx + col_w / 2, iy + (S(46) - fh_s) / 2, col_w - S(28), 1, tc);
+        }
     }
-    if (extra) draw_text(F_S, "Use Settings > Rescan songs to load any music you added", W / 2, by + bh - S(34), bw - S(40), 1, GRAY);
+
+    if (usb_dirty) {
+        draw_text(F_S, TR("检测到新音乐文件，请执行「重新扫描曲库」", "New files detected — run Rescan Library"),
+                  W / 2, my + mh - S(62), mw - S(48), 1, ACCENT);
+    }
+    draw_text(F_S, TR("上下 选择   L1/R1 切换左右列   左右 / A 调节执行   B 关闭",
+                      "Up/Down Select   L1/R1 Switch Column   Left/Right/A Adjust   B Close"),
+              W / 2, my + mh - S(36), mw - S(48), 1, DIM);
 }
 
 /* ============================ actions ============================ */
-static void brightness_restore(void) {
-    if (bl_via_ioctl) disp_set_brightness(bl_saved);
-    else bl_write(bl_saved > 0 ? bl_saved : bl_default);
-}
 static void wake(void) {
-    if (!screen_off) return;
-    screen_off = 0;
-    panel_power(1);
-    brightness_restore();
+    if (!platform_is_screen_off()) return;
+    platform_screen_wake();
     dirty = 1;
 }
 static void screen_off_enter(void) {
-    int dv = screen_ioctl ? disp_get_brightness() : -1;
-    bl_via_ioctl = dv > 0 && dv <= 255;
-    if (bl_via_ioctl) bl_saved = dv;
-    else { int v = bl_read(); bl_saved = v > 0 ? v : bl_default; }
-    menu_open = 0; screen_off = 1;
-    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255); SDL_RenderClear(ren); SDL_RenderPresent(ren);
-    if (bl_via_ioctl) disp_set_brightness(0); else bl_write(0);
-    panel_power(0);
+    menu_open = 0;
+    platform_screen_off(ren);
 }
 
 static void tags_open(void);
 static void open_menu(void) {
-    menu_n = 0;
-    menu_ids[menu_n++] = M_RESUME;
-    if (scr == SCR_NOW) {                                                  /* only offered from the Now Playing screen */
-        menu_ids[menu_n++] = M_EQ; menu_ids[menu_n++] = M_TAGS;
-        if (sn.valid) menu_ids[menu_n++] = M_ADDPL;
-    }
-    if (sn.valid && !sn.ended) menu_ids[menu_n++] = M_BG;
-    menu_ids[menu_n++] = M_SEARCH;
+    menu_l_n = 0;
+    if (scr == SCR_NOW) {
+        menu_l_ids[menu_l_n++] = M_EQ;
+        if (sn.valid) {
+            menu_l_ids[menu_l_n++] = M_ADDPL;
+            menu_l_ids[menu_l_n++] = M_TAGS;
+        }
+        if (sn.valid && !sn.ended) menu_l_ids[menu_l_n++] = M_BG;
+        menu_l_ids[menu_l_n++] = M_SEARCH;
+        menu_l_ids[menu_l_n++] = M_THEME;
+        menu_l_ids[menu_l_n++] = M_LANG;
+    } else {
+        if (sn.valid && !sn.ended) menu_l_ids[menu_l_n++] = M_BG;
+        else menu_l_ids[menu_l_n++] = M_RESUME;
+        menu_l_ids[menu_l_n++] = M_SEARCH;
+        menu_l_ids[menu_l_n++] = M_RESCAN;
 #ifndef NO_USB
-    menu_ids[menu_n++] = M_USB;
+        menu_l_ids[menu_l_n++] = M_USB_MTP;
 #endif
-    menu_ids[menu_n++] = M_SETTINGS;
-    menu_ids[menu_n++] = M_QUIT;
-    set_n = 0; set_ids[set_n++] = M_THEME; set_ids[set_n++] = M_LED; set_ids[set_n++] = M_RESCAN;
-    menu_sel = 0; menu_open = 1; theme_open = 0; set_open = 0; pick_open = 0;
+        menu_l_ids[menu_l_n++] = M_THEME;
+        menu_l_ids[menu_l_n++] = M_LANG;
+    }
+
+    menu_r_n = 0;
+    menu_r_ids[menu_r_n++] = M_KEEP_AWAKE;
+    menu_r_ids[menu_r_n++] = M_ECO;
+    menu_r_ids[menu_r_n++] = M_CPU;
+    menu_r_ids[menu_r_n++] = M_LED;
+    menu_r_ids[menu_r_n++] = M_DIM;
+    if (usbaudio_link_app_installed()) {
+        menu_r_ids[menu_r_n++] = M_USB_AUDIO;
+    }
+    menu_r_ids[menu_r_n++] = M_QUIT;
+
+    menu_col = 0;
+    menu_sel = 0;
+    menu_open = 1;
+    theme_open = 0;
+    pick_open = 0;
 }
 
 static void enter_bg(void) {
     menu_open = 0; bg = 1;
+    if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
+    platform_leave_foreground();
     gfx_shutdown();
     unlink(UI_PATH);                       /* tells launch.sh to hand the screen back to the OS */
 }
@@ -1850,6 +2371,7 @@ static void leave_bg(void) {
     if (!bg) return;
     if (gfx_init() < 0) { gfx_shutdown(); return; }
     bg = 0; dirty = 1; menu_open = 0;
+    platform_enter_foreground();
     scr = sn.valid ? SCR_NOW : SCR_GRID;
 }
 
@@ -1863,7 +2385,9 @@ static void usb_toggle(void) {
         if (access("/tmp/vibe.usbbusy", F_OK) != 0) break;
         SDL_PumpEvents();
         fill(0, 0, W, H, 0, 0, 0, 255);
-        draw_text(F_L, starting ? "Starting USB Music mode..." : "Stopping USB Music mode...", W / 2, H / 2 - S(20), 0, 1, WHITE);
+        draw_text(F_L, starting ? TR("正在启动 USB 传歌模式...", "Starting USB Music mode...")
+                                : TR("正在停止 USB 传歌模式...", "Stopping USB Music mode..."),
+                  W / 2, H / 2 - S(20), 0, 1, WHITE);
         SDL_RenderPresent(ren);
         SDL_Delay(100);
     }
@@ -1876,8 +2400,8 @@ static void usb_toggle(void) {
 static void switch_tab(int d);
 static void kb_submit(void) {
     if (!urlkb.text[0]) return;
-    if (dl_enqueue(urlkb.text, urlkb.text)) { dl_flash_msg("Queued"); ds = DS_QUEUE; ds_sel = ds_top = 0; }
-    else dl_flash_msg("That isn't a valid URL or video id");
+    if (dl_enqueue(urlkb.text, urlkb.text)) { dl_flash_msg(TR("已加入下载队列", "Queued")); ds = DS_QUEUE; ds_sel = ds_top = 0; }
+    else dl_flash_msg(TR("链接或视频 ID 无效", "That isn't a valid URL or video id"));
 }
 static void dl_press(int bt) {
     dres_n = dl_get_results(dres, DL_MAXRES, &dres_state);
@@ -1891,9 +2415,9 @@ static void dl_press(int bt) {
         case BT_A:
             if (ds_sel == 0) { ds = DS_SEARCH; dfocus = 0; }
             else if (ds_sel == 1) { memset(&urlkb, 0, sizeof urlkb); ds = DS_KEYS; }
-            else if (ds_sel == 2) { int n = dl_import_links(); char m[80]; if (n < 0) snprintf(m, sizeof m, "No links.txt in Music/Downloads"); else snprintf(m, sizeof m, "Queued %d link%s", n, n == 1 ? "" : "s"); dl_flash_msg(m); }
+            else if (ds_sel == 2) { int n = dl_import_links(); char m[80]; if (n < 0) snprintf(m, sizeof m, "%s", TR("Music/Downloads 下未找到 links.txt", "No links.txt in Music/Downloads")); else snprintf(m, sizeof m, TR("已加入 %d 条链接", "Queued %d links"), n); dl_flash_msg(m); }
             else if (ds_sel == 3) { ds = DS_QUEUE; ds_sel = ds_top = 0; }
-            else { dl_update_start(); dl_flash_msg("Updating yt-dlp..."); }
+            else { dl_update_start(); dl_flash_msg(TR("正在更新 yt-dlp...", "Updating yt-dlp...")); }
             break;
         }
     } else if (ds == DS_KEYS) {
@@ -1915,9 +2439,9 @@ static void dl_press(int bt) {
             case BT_B:     dfocus = 0; break;
             case BT_Y:     ds = DS_QUEUE; ds_sel = ds_top = 0; break;
             case BT_A:     { char lb[300]; snprintf(lb, sizeof lb, "%s%s%s", dres[dsel].title, dres[dsel].artist[0] ? " - " : "", dres[dsel].artist);
-                             dl_flash_msg(dl_enqueue(dres[dsel].id, lb) ? "Queued" : "Queue full"); } break;
+                             dl_flash_msg(dl_enqueue(dres[dsel].id, lb) ? TR("已加入队列", "Queued") : TR("队列已满", "Queue full")); } break;
             case BT_X:     { int c = 0; for (int i = 0; i < dres_n; i++) { char lb[300]; snprintf(lb, sizeof lb, "%s - %s", dres[i].title, dres[i].artist); c += dl_enqueue(dres[i].id, lb); }
-                             char m[48]; snprintf(m, sizeof m, "Queued %d songs", c); dl_flash_msg(m); } break;
+                             char m[48]; snprintf(m, sizeof m, TR("已加入 %d 首歌曲", "Queued %d songs"), c); dl_flash_msg(m); } break;
             }
         }
     } else {
@@ -1991,8 +2515,10 @@ static void draw_eq(void) {
     }
     draw_text(F_S, "Hz", gx + S(2), ty1 + S(40), 0, 0, DIM);
     int pi = eq_preset_index(); char pl[96];
-    snprintf(pl, sizeof pl, "L1/R1   Preset: %s", pi >= 0 ? EQ_PRESETS[pi].name : "Custom");
-    const char *btn[3] = { "X   Reset to default", pl, "B   Done" };
+    const char *eq_zh[EQ_NPRESETS] = { "平直", "低音增强", "高音增强", "人声", "摇滚", "电子", "原声" };
+    const char *pname = pi >= 0 ? (g_ui_lang == LANG_ZH ? eq_zh[pi] : EQ_PRESETS[pi].name) : TR("自定义", "Custom");
+    snprintf(pl, sizeof pl, TR("L1/R1   预设: %s", "L1/R1   Preset: %s"), pname);
+    const char *btn[3] = { TR("X   重置平直", "X   Reset to default"), pl, TR("B   完成", "B   Done") };
     int kr, kg, kb_; key_rgb(&kr, &kg, &kb_);
     int bw3 = (W - 2 * gx - 2 * S(20)) / 3, by = bot - S(104);
     for (int i = 0; i < 3; i++) {
@@ -2002,8 +2528,9 @@ static void draw_eq(void) {
     }
     if (eq_flash[0] && SDL_GetTicks() - eq_flash_t > 2500) eq_flash[0] = 0;
     if (eq_flash[0]) draw_text(F_M, eq_flash, W / 2, by - S(40), 0, 1, ACCENT);
-    draw_footer("Left/Right Band   Up/Down Gain   L1/R1 Preset   X Reset to default   B Done");
-    draw_title_header("Equalizer", "applies to all music");
+    draw_footer(TR("左右 选频段   上下 调增益   L1/R1 切预设   X 重置平直   B 完成",
+                   "Left/Right Band   Up/Down Gain   L1/R1 Preset   X Reset to default   B Done"));
+    draw_title_header(TR("内置均衡器", "Equalizer"), TR("应用于全部音乐", "applies to all music"));
 }
 static void eq_press(int bt) {
     switch (bt) {
@@ -2016,14 +2543,13 @@ static void eq_press(int bt) {
         p = bt == BT_R1 ? (p + 1) % EQ_NPRESETS : (p <= 0 ? EQ_NPRESETS - 1 : p - 1);
         for (int k = 0; k < 10; k++) engine_eq_set(k, EQ_PRESETS[p].g[k]);
         break; }
-    case BT_X:     engine_eq_reset(); snprintf(eq_flash, sizeof eq_flash, "Reset to default"); eq_flash_t = SDL_GetTicks(); break;
+    case BT_X:     engine_eq_reset(); snprintf(eq_flash, sizeof eq_flash, "%s", TR("已重置为平直", "Reset to default")); eq_flash_t = SDL_GetTicks(); break;
     case BT_A: case BT_B: settings_save(); scr = SCR_NOW; break;
     }
 }
 
 /* ---------- tag editor (MENU on Now Playing) ---------- */
 static Tags tg; static int tag_sel, tag_edit, tag_song = -1, tag_err; static Kbd tagkb; static char tag_msg[200];
-static const char *TAG_NAMES[7] = { "Title", "Artist", "Album", "Album artist", "Track number", "Year", "Genre" };
 static char *tag_field(int i) {
     switch (i) { case 0: return tg.title; case 1: return tg.artist; case 2: return tg.album; case 3: return tg.albumartist; case 4: return tg.track; case 5: return tg.date; default: return tg.genre; }
 }
@@ -2033,7 +2559,7 @@ static size_t tag_cap(int i) {
 static void tags_open(void) {
     if (!sn.valid) return;
     tag_song = sn.song; tag_sel = 0; tag_edit = 0; tag_msg[0] = 0; tag_err = 0;
-    if (tags_read(g_songs[tag_song].path, &tg) != 0) { memset(&tg, 0, sizeof tg); snprintf(tag_msg, sizeof tag_msg, "Couldn't read the tags of this file"); tag_err = 1; }
+    if (tags_read(g_songs[tag_song].path, &tg) != 0) { memset(&tg, 0, sizeof tg); snprintf(tag_msg, sizeof tag_msg, "%s", TR("无法读取此文件的标签", "Couldn't read the tags of this file")); tag_err = 1; }
     scr = SCR_TAGS;
 }
 static void draw_tags(void) {
@@ -2042,31 +2568,37 @@ static void draw_tags(void) {
     fill(0, 0, W, H, bgr, bgg, bgb, 255);
     int top = S(60), rowh = S(62), x = S(28), w = W - S(56);
     const char *fname = tag_song >= 0 ? strrchr(g_songs[tag_song].path, '/') : NULL;
+    const char *tlabels[7] = {
+        TR("标题", "Title"), TR("艺人", "Artist"), TR("专辑", "Album"),
+        TR("专辑艺人", "Album artist"), TR("音轨号", "Track number"), TR("年份", "Year"), TR("流派", "Genre")
+    };
     if (tag_edit) {
         int kw = S(86), kh = S(74), x0 = (W - 10 * kw) / 2;
-        kbd_box(&tagkb, x0, top + S(24), 10 * kw, S(60), 1, TAG_NAMES[tag_sel]);
-        kbd_draw(&tagkb, x0, top + S(110), kw, kh, 1, "OK", "Cancel");
-        draw_footer("A Type   B Delete   X Space   Y Layer   L1/R1 Cursor   L2 Exit   START OK");
-        char t[64]; snprintf(t, sizeof t, "Edit: %s", TAG_NAMES[tag_sel]);
+        kbd_box(&tagkb, x0, top + S(24), 10 * kw, S(60), 1, tlabels[tag_sel]);
+        kbd_draw(&tagkb, x0, top + S(110), kw, kh, 1, TR("确定", "OK"), TR("取消", "Cancel"));
+        draw_footer(TR("A 输入   B 退格   X 空格   Y 切换键盘   L1/R1 光标   L2 退出   START 确定",
+                       "A Type   B Delete   X Space   Y Layer   L1/R1 Cursor   L2 Exit   START OK"));
+        char t[64]; snprintf(t, sizeof t, TR("编辑: %s", "Edit: %s"), tlabels[tag_sel]);
         draw_title_header(t, "");
         return;
     }
     for (int i = 0; i < 9; i++) {
         int y = top + S(10) + i * rowh;
         if (i < 7) {
-            draw_text(F_S, TAG_NAMES[i], x + S(20), y + S(18), S(200), 0, DIM);
+            draw_text(F_S, tlabels[i], x + S(20), y + S(18), S(200), 0, DIM);
             const char *v = tag_field(i);
-            draw_text(F_M, v[0] ? v : "(empty)", x + S(240), y + S(12), w - S(260), 0, i == tag_sel ? (v[0] ? WHITE : GRAY) : (v[0] ? GRAY : DIM));
-        } else draw_text(F_M, i == 7 ? "Save to file" : "Cancel", x + S(20), y + S(12), w - S(40), 0, i == 7 ? ACCENT : (i == tag_sel ? WHITE : GRAY));
+            draw_text(F_M, v[0] ? v : TR("(空)", "(empty)"), x + S(240), y + S(12), w - S(260), 0, i == tag_sel ? (v[0] ? WHITE : GRAY) : (v[0] ? GRAY : DIM));
+        } else draw_text(F_M, i == 7 ? TR("保存到文件", "Save to file") : TR("取消", "Cancel"), x + S(20), y + S(12), w - S(40), 0, i == 7 ? ACCENT : (i == tag_sel ? WHITE : GRAY));
         if (i == tag_sel) glow_rect(x - S(8), y, w + S(16), rowh - S(8));
     }
     if (tag_msg[0]) draw_text(F_M, tag_msg, W / 2, H - S(92), W - S(80), 1, tag_err ? (SDL_Color){ 255, 110, 110, 255 } : ACCENT);
-    draw_footer("A Edit   Up/Down Choose   B Back   (changes the song's file)");
-    draw_title_header("Edit tags", fname ? fname + 1 : "");
+    draw_footer(TR("A 编辑   上下 选择   B 返回   (将直接修改原音频文件)",
+                   "A Edit   Up/Down Choose   B Back   (changes the song's file)"));
+    draw_title_header(TR("编辑歌曲标签", "Edit tags"), fname ? fname + 1 : "");
 }
 static void tags_save(void) {
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 255); SDL_RenderClear(ren);
-    draw_text(F_L, "Saving tags...", W / 2, H / 2 - S(20), 0, 1, WHITE);
+    draw_text(F_L, TR("正在保存标签...", "Saving tags..."), W / 2, H / 2 - S(20), 0, 1, WHITE);
     SDL_RenderPresent(ren);
     char err[160] = "";
     if (tags_write(g_songs[tag_song].path, &tg, err, sizeof err) == 0) {
@@ -2080,8 +2612,8 @@ static void tags_save(void) {
         reset_roots();
         vs[0] = saved_root[tab];
         snres = 0; skb.text[0] = 0;
-        snprintf(tag_msg, sizeof tag_msg, "Saved"); tag_err = 0;
-    } else { snprintf(tag_msg, sizeof tag_msg, "Not saved: %s", err); tag_err = 1; }
+        snprintf(tag_msg, sizeof tag_msg, "%s", TR("已保存", "Saved")); tag_err = 0;
+    } else { snprintf(tag_msg, sizeof tag_msg, TR("保存失败: %s", "Not saved: %s"), err); tag_err = 1; }
 }
 static void tags_press(int bt) {
     if (tag_edit) {
@@ -2106,7 +2638,7 @@ static void scan_cb(int n);
 static void rescan_library(void) {
     snres = 0; skb.text[0] = 0;
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 255); SDL_RenderClear(ren);
-    draw_text(F_L, "Rescanning...", W / 2, H / 2 - S(20), 0, 1, WHITE);
+    draw_text(F_L, TR("正在扫描曲库...", "Rescanning..."), W / 2, H / 2 - S(20), 0, 1, WHITE);
     SDL_RenderPresent(ren);
     engine_reset();                                   /* playback stops: song indices are about to change */
     loader_quiesce();
@@ -2147,9 +2679,9 @@ static void pick_press(int bt) {
         if (pick_sel == 0) plname_open(sn.song, SCR_NOW);
         else {
             int r = pl_add_path(pick_sel - 1, g_songs[sn.song].path); char m[160];
-            if (r > 0) { pl_save(); snprintf(m, sizeof m, "Added to \"%s\"", pls[pick_sel - 1].name); }
-            else if (r == 0) snprintf(m, sizeof m, "Already in \"%s\"", pls[pick_sel - 1].name);
-            else snprintf(m, sizeof m, "Couldn't add the song");
+            if (r > 0) { pl_save(); snprintf(m, sizeof m, TR("已添加到「%s」", "Added to \"%s\""), pls[pick_sel - 1].name); }
+            else if (r == 0) snprintf(m, sizeof m, TR("已在「%s」中", "Already in \"%s\""), pls[pick_sel - 1].name);
+            else snprintf(m, sizeof m, "%s", TR("添加歌曲失败", "Couldn't add the song"));
             ui_toast(m);
         }
         break;
@@ -2157,38 +2689,259 @@ static void pick_press(int bt) {
     if (pick_sel < pick_top) pick_top = pick_sel;
     if (pick_sel >= pick_top + 8) pick_top = pick_sel - 7;
 }
-static void settings_press(int bt) {
+
+static void open_usb_dac_detail(void) {
+    usbaudio_link_poll(SDL_GetTicks(), 0, 1, NULL);
+    if (usbaudio_link_get_dac_detail(&g_dac_detail) != 0) {
+        ui_toast(TR("当前未接入外部 USB DAC", "No USB DAC connected"));
+        return;
+    }
+    g_dac_detail_scroll = 0;
+    scr = SCR_USB_DAC_DETAIL;
+}
+
+static void step_usb_audio_option(int opt, int d) {
+    UsbLinkState ust;
+    usbaudio_link_get_state(&ust);
+    char msg[96];
+    switch (opt) {
+    case 0: open_usb_dac_detail(); break;
+    case 1:
+        g_usb_cfg.enabled = !g_usb_cfg.enabled;
+        settings_save();
+        apply_usb_audio_route(0);
+        ui_toast(g_usb_cfg.enabled ? TR("USB 音频联动已开启", "USB Audio Link Enabled")
+                                   : TR("USB 音频联动已关闭 (回退 44.1kHz S16)", "USB Audio Link Disabled"));
+        break;
+    case 2:
+        g_usb_cfg.hi_res_32bit = !g_usb_cfg.hi_res_32bit;
+        settings_save();
+        if (g_usb_cfg.enabled && ust.connected) apply_usb_audio_route(0);
+        ui_toast(g_usb_cfg.hi_res_32bit ? TR("高位深管线: 32-bit 浮点直通", "Pipeline: 32-bit Float")
+                                        : TR("高位深管线: 标准 16-bit", "Pipeline: Standard 16-bit"));
+        break;
+    case 3:
+        g_usb_cfg.native_rate = !g_usb_cfg.native_rate;
+        settings_save();
+        if (g_usb_cfg.enabled && ust.connected) apply_usb_audio_route(0);
+        ui_toast(g_usb_cfg.native_rate ? TR("采样率策略: 原生自适应直通", "Sample Rate: Native Adaptive")
+                                       : TR("采样率策略: 固定 44.1 kHz", "Sample Rate: Fixed 44.1 kHz"));
+        break;
+    case 4:
+        g_usb_cfg.hotplug_mode = (g_usb_cfg.hotplug_mode + d + USB_HOTPLUG_MODE_COUNT) % USB_HOTPLUG_MODE_COUNT;
+        settings_save();
+        snprintf(msg, sizeof(msg), TR("热插拔响应: %s", "Hotplug: %s"), usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
+        ui_toast(msg);
+        break;
+    case 5:
+        if (usbaudio_link_set_eq_enabled(!ust.eq_enabled) == 0) {
+            ui_toast(!ust.eq_enabled ? TR("USB 全局 EQ 已开启", "USB Global EQ On")
+                                     : TR("USB 全局 EQ 已旁路", "USB Global EQ Bypassed"));
+        }
+        break;
+    case 6: {
+        int n = usbaudio_link_preset_count();
+        if (n > 0) {
+            int next = (ust.active_preset_idx + d + n) % n;
+            if (usbaudio_link_select_preset(next) == 0) {
+                snprintf(msg, sizeof(msg), TR("EQ 预设: %s", "EQ Preset: %s"), usbaudio_link_preset_name(next));
+                ui_toast(msg);
+            }
+        }
+        break;
+    }
+    case 7:
+        g_usb_cfg.dim_eq_preset = (g_usb_cfg.dim_eq_preset + d + USB_DIM_EQ_COUNT) % USB_DIM_EQ_COUNT;
+        settings_save();
+        snprintf(msg, sizeof(msg), TR("暗夜自动切 EQ: %s", "Dim Auto EQ: %s"), usbaudio_link_dim_eq_label(g_usb_cfg.dim_eq_preset));
+        ui_toast(msg);
+        break;
+    }
+}
+
+static void usb_audio_press(int bt) {
     switch (bt) {
-    case BT_UP:   set_sel = set_sel > 0 ? set_sel - 1 : set_n - 1; break;
-    case BT_DOWN: set_sel = set_sel < set_n - 1 ? set_sel + 1 : 0; break;
-    case BT_B: case BT_MENU: set_open = 0; break;
+    case BT_UP:   g_usb_sel = (g_usb_sel + USB_OPT_COUNT - 1) % USB_OPT_COUNT; break;
+    case BT_DOWN: g_usb_sel = (g_usb_sel + 1) % USB_OPT_COUNT; break;
+    case BT_LEFT:
+        if (g_usb_sel > 0 && usbaudio_link_daemon_alive()) step_usb_audio_option(g_usb_sel, -1);
+        break;
+    case BT_RIGHT:
+        if (g_usb_sel > 0 && usbaudio_link_daemon_alive()) step_usb_audio_option(g_usb_sel, 1);
+        break;
     case BT_A:
-        switch (set_ids[set_sel]) {
-        case M_THEME: theme_open = 1; theme_sel = theme_orig = theme_cur; theme_top = theme_sel > 7 ? theme_sel - 7 : 0; break;
-        case M_LED: led_on_cfg = !led_on_cfg; settings_save(); if (!led_on_cfg) led_restore(); break;
-        case M_RESCAN: set_open = 0; rescan_library(); menu_open = 0; break;
+        if (!usbaudio_link_daemon_alive()) {
+            if (usbaudio_link_launch_daemon() == 0) {
+                ui_toast(TR("UsbAudio 后台服务已启动", "UsbAudio daemon started"));
+                apply_usb_audio_route(0);
+            } else {
+                ui_toast(TR("启动 UsbAudio 服务失败", "Failed to start UsbAudio"));
+            }
+        } else {
+            step_usb_audio_option(g_usb_sel, 1);
+        }
+        break;
+    case BT_B:
+        scr = (g_usb_prev_scr == SCR_USB_AUDIO || g_usb_prev_scr == SCR_USB_DAC_DETAIL) ? SCR_GRID : g_usb_prev_scr;
+        break;
+    }
+}
+
+static void usb_dac_detail_press(int bt) {
+    int max_scroll = g_dac_detail.num_altsets > 4 ? g_dac_detail.num_altsets - 4 : 0;
+    switch (bt) {
+    case BT_UP:   if (g_dac_detail_scroll > 0) g_dac_detail_scroll--; break;
+    case BT_DOWN: if (g_dac_detail_scroll < max_scroll) g_dac_detail_scroll++; break;
+    case BT_A:
+        usbaudio_link_poll(SDL_GetTicks(), 0, 1, NULL);
+        if (usbaudio_link_get_dac_detail(&g_dac_detail) == 0) ui_toast(TR("已刷新 DAC 硬件状态", "DAC status refreshed"));
+        else { ui_toast(TR("USB DAC 已断开", "USB DAC disconnected")); scr = SCR_USB_AUDIO; }
+        break;
+    case BT_B: scr = SCR_USB_AUDIO; break;
+    }
+}
+
+static void resume_save(void);
+static void cleanup(void);
+
+static void poweroff_modal_press(int bt) {
+    switch (bt) {
+    case BT_UP: case BT_DOWN: case BT_LEFT: case BT_RIGHT:
+        g_poweroff_sel = 1 - g_poweroff_sel;
+        break;
+    case BT_B: case BT_MENU:
+        g_poweroff_modal = 0;
+        break;
+    case BT_A:
+        if (g_poweroff_sel == 0) {
+            g_poweroff_modal = 0;
+        } else {
+            g_poweroff_modal = 0;
+            resume_save();
+            settings_save();
+            cleanup();
+            platform_poweroff();
+            want_quit = 1;
         }
         break;
     }
 }
 
+static void menu_step_item(int id, int d, int is_a) {
+    char msg[128];
+    switch (id) {
+    case M_RESUME: if (is_a) menu_open = 0; break;
+    case M_BG:     if (is_a) enter_bg(); break;
+    case M_EQ:     if (is_a) { menu_open = 0; scr = SCR_EQ; } break;
+    case M_TAGS:   if (is_a) { menu_open = 0; tags_open(); } break;
+    case M_ADDPL:  if (is_a) { pick_open = 1; pick_sel = 0; pick_top = 0; } break;
+    case M_SEARCH: if (is_a) { menu_open = 0; scr = SCR_SEARCH; sfocus = 0; } break;
+    case M_RESCAN: if (is_a) { menu_open = 0; rescan_library(); } break;
+    case M_USB_MTP: if (is_a) usb_toggle(); break;
+    case M_THEME:
+        if (is_a) { theme_open = 1; theme_sel = theme_orig = theme_cur; theme_top = theme_sel > 7 ? theme_sel - 7 : 0; }
+        break;
+    case M_LANG:
+        g_ui_lang = (UiLang)((g_ui_lang + (d >= 0 ? 1 : LANG_COUNT - 1)) % LANG_COUNT);
+        settings_save();
+        ui_toast(g_ui_lang == LANG_ZH ? "已切换为简体中文" : "Switched to English");
+        break;
+    case M_KEEP_AWAKE:
+        g_keep_awake_cfg = !g_keep_awake_cfg;
+        platform_keep_awake_set(g_keep_awake_cfg);
+        settings_save();
+        ui_toast(g_keep_awake_cfg
+                 ? TR("防休眠接管已开启 (短按电源黑屏 / 长按关机)", "Keep-Awake On (Power: Short=ScreenOff, Long=PowerOff)")
+                 : TR("防休眠接管已关闭 (恢复原厂电源键休眠)", "Keep-Awake Off (Stock sleep restored)"));
+        break;
+    case M_ECO: {
+        int next = ((int)platform_eco_get_mode() + d + ECO_MODE_COUNT) % ECO_MODE_COUNT;
+        platform_eco_set_mode((EcoMode)next);
+        settings_save();
+        snprintf(msg, sizeof(msg), TR("息屏省电: %s", "Screen-Off Eco: %s"), platform_eco_mode_label((EcoMode)next));
+        ui_toast(msg);
+        break;
+    }
+    case M_CPU: {
+        int next = ((int)platform_cpu_get_mode() + d + CPU_MODE_COUNT) % CPU_MODE_COUNT;
+        platform_cpu_set_mode((CpuMode)next);
+        settings_save();
+        int mhz = platform_cpu_applied_mhz();
+        if (mhz > 0) snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s (%dMHz)", "CPU Mode: %s (%dMHz)"), platform_cpu_mode_label((CpuMode)next), mhz);
+        else snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s", "CPU Mode: %s"), platform_cpu_mode_label((CpuMode)next));
+        ui_toast(msg);
+        break;
+    }
+    case M_LED: {
+        int next = ((int)platform_led_get_mode() + d + LED_MODE_COUNT) % LED_MODE_COUNT;
+        platform_led_set_mode((LedMode)next);
+        engine_set_vu_enabled(next == LED_MODE_VU);
+        settings_save();
+        snprintf(msg, sizeof(msg), TR("氛围灯光: %s", "LED Mode: %s"), platform_led_mode_label((LedMode)next));
+        ui_toast(msg);
+        break;
+    }
+    case M_DIM: {
+        int next = !platform_is_dim_mode();
+        set_dim_mode_with_eq(next);
+        if (next) menu_open = 0;
+        ui_toast(next ? TR("暗夜模式已开启 (双击 A 暂停 / B 退出)", "Dim Mode On (2xA Pause / B Exit)")
+                      : TR("暗夜模式已关闭", "Dim Mode Off"));
+        break;
+    }
+    case M_USB_AUDIO:
+        if (is_a) {
+            if (!usbaudio_link_daemon_alive()) {
+                if (usbaudio_link_launch_daemon() == 0) {
+                    ui_toast(TR("UsbAudio 后台服务已启动", "UsbAudio daemon started"));
+                    apply_usb_audio_route(0);
+                } else {
+                    ui_toast(TR("启动 UsbAudio 服务失败", "Failed to start UsbAudio"));
+                    break;
+                }
+            }
+            menu_open = 0;
+            g_usb_prev_scr = scr;
+            g_usb_sel = 0;
+            scr = SCR_USB_AUDIO;
+        }
+        break;
+    case M_QUIT:
+        if (is_a) want_quit = 1;
+        break;
+    }
+}
+
+static int menu_item_is_adjustable(int id) {
+    return id == M_LANG || id == M_KEEP_AWAKE || id == M_ECO || id == M_CPU || id == M_LED || id == M_DIM;
+}
+
 static void menu_press(int bt) {
+    int cnt = (menu_col == 0) ? menu_l_n : menu_r_n;
+    const int *ids = (menu_col == 0) ? menu_l_ids : menu_r_ids;
+    if (menu_sel >= cnt) menu_sel = cnt - 1;
     switch (bt) {
-    case BT_UP:   menu_sel = menu_sel > 0 ? menu_sel - 1 : menu_n - 1; break;               /* wrap around */
-    case BT_DOWN: menu_sel = menu_sel < menu_n - 1 ? menu_sel + 1 : 0; break;
+    case BT_UP:   menu_sel = menu_sel > 0 ? menu_sel - 1 : cnt - 1; break;
+    case BT_DOWN: menu_sel = menu_sel < cnt - 1 ? menu_sel + 1 : 0; break;
+    case BT_L1: case BT_R1:
+        menu_col = 1 - menu_col;
+        cnt = (menu_col == 0) ? menu_l_n : menu_r_n;
+        if (menu_sel >= cnt) menu_sel = cnt - 1;
+        break;
+    case BT_LEFT: case BT_RIGHT: {
+        int id = ids[menu_sel];
+        if (menu_item_is_adjustable(id)) {
+            menu_step_item(id, bt == BT_RIGHT ? 1 : -1, 0);
+        } else {
+            menu_col = 1 - menu_col;
+            cnt = (menu_col == 0) ? menu_l_n : menu_r_n;
+            if (menu_sel >= cnt) menu_sel = cnt - 1;
+        }
+        break;
+    }
     case BT_B: case BT_MENU: menu_open = 0; break;
     case BT_A:
-        switch (menu_ids[menu_sel]) {
-        case M_RESUME: menu_open = 0; break;
-        case M_BG: enter_bg(); break;
-        case M_SETTINGS: set_open = 1; set_sel = 0; break;
-        case M_ADDPL: pick_open = 1; pick_sel = 0; pick_top = 0; break;
-        case M_USB: usb_toggle(); break;
-        case M_SEARCH: menu_open = 0; scr = SCR_SEARCH; sfocus = 0; break;
-        case M_EQ: menu_open = 0; scr = SCR_EQ; break;
-        case M_TAGS: menu_open = 0; tags_open(); break;
-        case M_QUIT: want_quit = 1; break;
-        }
+        menu_step_item(ids[menu_sel], 1, 1);
         break;
     }
 }
@@ -2253,8 +3006,8 @@ static void pl_press(int bt) {                               /* the Playlists ta
         break;
     case BT_X:
         if (v->sel > 0) {
-            if (conf == v->sel) { pl_delete(v->sel - 1); pl_save(); if (v->sel > npl) v->sel = npl; ui_toast("Playlist deleted"); }
-            else { pl_confirm = v->sel; ui_toast("Press X again to delete this playlist"); }
+            if (conf == v->sel) { pl_delete(v->sel - 1); pl_save(); if (v->sel > npl) v->sel = npl; ui_toast(TR("歌单已删除", "Playlist deleted")); }
+            else { pl_confirm = v->sel; ui_toast(TR("再按一次 X 确认删除此歌单", "Press X again to delete this playlist")); }
         }
         break;
     case BT_Y: if (sn.valid || pending_song >= 0) scr = SCR_NOW; else if (rs_valid) resume_playback(); break;
@@ -2297,7 +3050,7 @@ static void browse_press(int bt) {
         if (v->kind == VK_PL_SONGS) {
             pl_remove_at(v->param, plv_pi[v->sel]); pl_save(); plv_rebuild(v->param);
             if (v->sel >= plv_n && v->sel > 0) v->sel = plv_n - 1;
-            ui_toast("Removed from the playlist");
+            ui_toast(TR("已从歌单移除", "Removed from the playlist"));
         } else engine_toggle_shuffle();
         break;
     case BT_Y: if (sn.valid || pending_song >= 0) scr = SCR_NOW; else if (rs_valid) resume_playback(); break;
@@ -2334,11 +3087,39 @@ static void now_press(int bt) {
 }
 static void press(int bt) {
     dirty = 1;
-    if (screen_off) { if (bt == BT_SELECT) wake(); return; }
-    if (menu_open) { if (theme_open) theme_press(bt); else if (pick_open) pick_press(bt); else if (set_open) settings_press(bt); else menu_press(bt); return; }
-    if (bt == BT_MENU) { open_menu(); return; }
+    if (platform_is_screen_off()) { if (bt == BT_SELECT) wake(); return; }
+    if (g_poweroff_modal) { poweroff_modal_press(bt); return; }
+    if (platform_is_dim_mode()) {
+        if (bt == BT_SELECT) { screen_off_enter(); return; }
+        if (bt == BT_B || bt == BT_MENU || bt == BT_START) {
+            g_dim_last_a_ms = 0;
+            set_dim_mode_with_eq(0);
+            ui_toast(TR("已退出暗夜模式", "Dim Mode Off"));
+        } else if (bt == BT_A) {
+            Uint32 now = SDL_GetTicks();
+            if (g_dim_last_a_ms != 0 && (now - g_dim_last_a_ms) <= 450u) {
+                g_dim_last_a_ms = 0;
+                engine_toggle_pause();
+                Snap s; engine_snapshot(&s);
+                ui_toast(s.paused ? TR("已暂停", "Paused") : TR("继续播放", "Playing"));
+            } else {
+                g_dim_last_a_ms = now;
+                ui_toast(TR("再按一次 A 暂停/继续 (B 退出暗夜)", "Press A again to pause/play (B exit dim)"));
+            }
+        }
+        return;
+    }
+    if (menu_open) { if (theme_open) theme_press(bt); else if (pick_open) pick_press(bt); else menu_press(bt); return; }
+    if (bt == BT_MENU && scr != SCR_USB_AUDIO && scr != SCR_USB_DAC_DETAIL) { open_menu(); return; }
     if (bt == BT_SELECT) { screen_off_enter(); return; }
-    if (scr == SCR_GRID) browse_press(bt); else if (scr == SCR_SEARCH) search_press(bt); else if (scr == SCR_EQ) eq_press(bt); else if (scr == SCR_TAGS) tags_press(bt); else if (scr == SCR_PLNAME) plname_press(bt); else now_press(bt);
+    if (scr == SCR_GRID) browse_press(bt);
+    else if (scr == SCR_SEARCH) search_press(bt);
+    else if (scr == SCR_EQ) eq_press(bt);
+    else if (scr == SCR_TAGS) tags_press(bt);
+    else if (scr == SCR_PLNAME) plname_press(bt);
+    else if (scr == SCR_USB_AUDIO) usb_audio_press(bt);
+    else if (scr == SCR_USB_DAC_DETAIL) usb_dac_detail_press(bt);
+    else now_press(bt);
 }
 
 /* ---------- hold-to-repeat for the d-pad ---------- */
@@ -2374,7 +3155,7 @@ static void process_event(SDL_Event *e) {
     switch (e->type) {
     case SDL_KEYDOWN: {
         if (e->key.repeat) break;
-        if (screen_off) { if (e->key.keysym.sym == SDLK_TAB) wake(); break; }
+        if (platform_is_screen_off()) { if (e->key.keysym.sym == SDLK_TAB) wake(); break; }
         int k = e->key.keysym.sym;
         if (k == SDLK_UP) dir_press(BT_UP); else if (k == SDLK_DOWN) dir_press(BT_DOWN);
         else if (k == SDLK_LEFT) dir_press(BT_LEFT); else if (k == SDLK_RIGHT) dir_press(BT_RIGHT);
@@ -2392,12 +3173,12 @@ static void process_event(SDL_Event *e) {
         else if (k == SDLK_LEFT) dir_release(BT_LEFT); else if (k == SDLK_RIGHT) dir_release(BT_RIGHT);
         break; }
     case SDL_JOYBUTTONDOWN:
-        if (screen_off) { if (jmap[BT_SELECT] == e->jbutton.button) wake(); break; }
+        if (platform_is_screen_off()) { if (jmap[BT_SELECT] == e->jbutton.button) wake(); break; }
         for (int i = BT_A; i < BT_COUNT; i++) if (jmap[i] == e->jbutton.button) { press(i); break; }
         break;
     case SDL_JOYHATMOTION: {
         int v = e->jhat.value;
-        if (screen_off) { hat_prev = v; break; }
+        if (platform_is_screen_off()) { hat_prev = v; break; }
         static const int bits[4] = { SDL_HAT_UP, SDL_HAT_DOWN, SDL_HAT_LEFT, SDL_HAT_RIGHT };
         for (int d = 0; d < 4; d++) {
             if ((v & bits[d]) && !(hat_prev & bits[d])) dir_press(d);
@@ -2408,13 +3189,13 @@ static void process_event(SDL_Event *e) {
         int a = e->jaxis.axis;
         if (a == axis_l2 || a == axis_r2) {
             int *st = &trig[a == axis_r2], pr = e->jaxis.value > 16000;
-            if (pr && !*st) { *st = 1; if (!screen_off) press(a == axis_l2 ? BT_L2 : BT_R2); }
+            if (pr && !*st) { *st = 1; if (!platform_is_screen_off()) press(a == axis_l2 ? BT_L2 : BT_R2); }
             else if (!pr) *st = 0;
             break;
         }
         if (a > 1) break;
         int v = e->jaxis.value, s = v > 16000 ? 1 : v < -16000 ? -1 : 0;
-        if (screen_off) { ax_prev[a] = s; break; }
+        if (platform_is_screen_off()) { ax_prev[a] = s; break; }
         int neg = a == 0 ? BT_LEFT : BT_UP, pos = a == 0 ? BT_RIGHT : BT_DOWN;
         if (s != ax_prev[a]) {
             if (ax_prev[a] == -1) dir_release(neg);
@@ -2463,72 +3244,18 @@ static void cpu_state(char *out, size_t n) {
     snprintf(out, n, "cpu0 %s kHz, governor %s", fq, gv);
 }
 
-/* ============================ LEDs ============================
-   The Brick's LEDs are driven through /sys/class/led_anim: per zone a hex colour (effect_rgb_hex_<zone>) and an
-   effect (effect_<zone>: 0 off, 4 static). Zones: m = top strip, f1/f2 = front function keys, lr = shoulder lights.
-   While the UI is visible the LEDs follow the glow colour; the stock settings are put back when the UI is hidden
-   (a game starts), when the app quits, and when LED sync is turned off. The OS's own LED switch is respected. */
-static const char *LED_ZONES[4] = { "m", "f1", "f2", "lr" };
-static char led_saved_hex[4][16]; static int led_saved_fx[4];
-static int led_cur;                                   /* 0 = stock is in control, 1 = following the glow, 2 = dark */
-
-static int led_read(const char *path, char *out, size_t n) {
-    FILE *f = fopen(path, "r"); if (!f) return 0;
-    if (!fgets(out, (int)n, f)) out[0] = 0;
-    fclose(f); out[strcspn(out, " \r\n")] = 0;
-    return 1;
-}
-static void led_put(const char *path, const char *val) { FILE *f = fopen(path, "w"); if (f) { fputs(val, f); fclose(f); } }
-static void led_zone(int z, const char *hex, int fx) {
-    char p[96], v[16];
-    if (hex) { snprintf(p, sizeof p, "/sys/class/led_anim/effect_rgb_hex_%s", LED_ZONES[z]); led_put(p, hex); }
-    snprintf(p, sizeof p, "/sys/class/led_anim/effect_%s", LED_ZONES[z]); snprintf(v, sizeof v, "%d", fx); led_put(p, v);
-}
-static void led_save(void) {
-    for (int z = 0; z < 4; z++) {
-        char p[96], t[16] = "";
-        snprintf(p, sizeof p, "/sys/class/led_anim/effect_rgb_hex_%s", LED_ZONES[z]);
-        if (!led_read(p, led_saved_hex[z], sizeof led_saved_hex[z])) snprintf(led_saved_hex[z], sizeof led_saved_hex[z], "FFFFFF");
-        snprintf(p, sizeof p, "/sys/class/led_anim/effect_%s", LED_ZONES[z]);
-        led_saved_fx[z] = led_read(p, t, sizeof t) ? atoi(t) : 4;
-    }
-}
-static void led_restore(void) {
-    if (!led_cur) return;
-    for (int z = 0; z < 4; z++) led_zone(z, led_saved_hex[z], led_saved_fx[z]);
-    led_cur = 0;
-}
-static int led_stock_switch(void) {                   /* the OS's own "LEDs on/off" setting */
-    FILE *f = fopen("/mnt/UDISK/system.json", "r"); if (!f) return 1;
-    char buf[8192]; size_t n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0; fclose(f);
-    char *p = strstr(buf, "\"ledswitch\""); if (!p) return 1;
-    p = strchr(p, ':'); return p ? atoi(p + 1) != 0 : 1;
-}
+/* ============================ LEDs (delegated to platform.c 23-slot stereo VU) ============================ */
 static void led_tick(void) {
-    static Uint32 last_ms, json_ms; static int stock_on = 1; static uint32_t last_rgb = 0xFFFFFFFFu;
-    Uint32 now = SDL_GetTicks();
-    if (!json_ms || now - json_ms > 5000) { json_ms = now | 1; stock_on = led_stock_switch(); }
-    int low = bat_pct >= 0 && bat_pct <= 10 && !bat_chg;               /* leave the stock low-battery warning alone */
-    int want = (!led_on_cfg || !stock_on || bg || low) ? 0 : (screen_off && led_screen_off ? 2 : 1);
-    if (want != led_cur) {
-        if (want == 0) led_restore();
-        else {
-            if (led_cur == 0) led_save();
-            if (want == 2) for (int z = 0; z < 4; z++) led_zone(z, NULL, 0);
-            led_cur = want; last_rgb = 0xFFFFFFFFu;
-        }
-    }
-    if (led_cur == 1 && now - last_ms >= 80) {
-        last_ms = now;
-        int r = (int)gcol[0], g = (int)gcol[1], b = (int)gcol[2];
-        if (last_rgb != 0xFFFFFFFFu) {                                   /* skip tiny changes */
-            int dr = r - (int)((last_rgb >> 16) & 255), dg = g - (int)((last_rgb >> 8) & 255), db = b - (int)(last_rgb & 255);
-            if (abs(dr) < 4 && abs(dg) < 4 && abs(db) < 4) return;
-        }
-        char hex[8]; snprintf(hex, sizeof hex, "%02X%02X%02X", r & 255, g & 255, b & 255);
-        for (int z = 0; z < 4; z++) led_zone(z, hex, 4);
-        last_rgb = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-    }
+    float vl = 0.0f, vr = 0.0f;
+    engine_get_vu(&vl, &vr);
+    SDL_Color accent = {
+        (Uint8)((int)gcol[0] & 255),
+        (Uint8)((int)gcol[1] & 255),
+        (Uint8)((int)gcol[2] & 255),
+        255
+    };
+    int playing = sn.valid && !sn.paused && !sn.ended;
+    platform_led_update(accent, vl, vr, playing, platform_is_dim_mode(), bat_pct, bat_chg, bg);
 }
 
 /* ---- resume.cfg ---- */
@@ -2568,11 +3295,21 @@ static void resume_tick(void) {                       /* save on song/pause chan
 
 static void on_sig(int s) { (void)s; want_quit = 1; }
 
+static void on_crash_sig(int sig) {
+    char buf[48] = "[VIBE] FATAL SIGNAL ";
+    int n = 20;
+    if (sig >= 10) buf[n++] = (char)('0' + (sig / 10) % 10);
+    buf[n++] = (char)('0' + (sig % 10));
+    buf[n++] = '\n';
+    if (write(2, buf, (size_t)n) < 0) {}
+    _exit(128 + sig);
+}
+
 static void scan_cb(int n) {
     if (n % 20) return;
     SDL_PumpEvents();
     SDL_SetRenderDrawColor(ren, 18, 18, 22, 255); SDL_RenderClear(ren);
-    char b[64]; snprintf(b, sizeof b, "Scanning library... %d", n);
+    char b[64]; snprintf(b, sizeof b, TR("正在扫描曲库... %d", "Scanning library... %d"), n);
     draw_text(F_L, b, W / 2, H / 2 - S(20), 0, 1, WHITE);
     SDL_RenderPresent(ren);
 }
@@ -2599,7 +3336,7 @@ static void osd_toast(const char *text) {
 static void fire_hotkey(int action) {
     if (!bg) return;                          /* while the UI is visible, normal buttons apply */
     Snap s;
-    if (action == HK_PAUSE) { engine_toggle_pause(); engine_snapshot(&s); osd_toast(s.paused ? "Paused" : "Playing"); }
+    if (action == HK_PAUSE) { engine_toggle_pause(); engine_snapshot(&s); osd_toast(s.paused ? TR("已暂停", "Paused") : TR("继续播放", "Playing")); }
     else {
         if (action == HK_NEXT) engine_next(); else engine_prev();
         SDL_Delay(300);                       /* let the new track start so we can name it */
@@ -2639,15 +3376,22 @@ static void *hotkey_main(void *a) {
     return NULL;
 }
 
+static int g_cleaned_up = 0;
 static void cleanup(void) {
+    if (g_cleaned_up) return;
+    g_cleaned_up = 1;
     dl_shutdown();
     resume_save();
-    led_restore();
+    if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
     if (usb_on) { if (system("sh ./usbmusic.sh stop >> app.log 2>&1")) {} }
-    if (screen_off) { panel_power(1); brightness_restore(); }
+    platform_leave_foreground();
+    platform_keep_awake_shutdown();
+    platform_cpu_shutdown();
+    platform_led_shutdown();
+    platform_restore_brightness();
     pthread_mutex_lock(&lmu); lquit = 1; pthread_cond_signal(&lcv); pthread_mutex_unlock(&lmu);
     engine_shutdown();
-    pthread_join(loader_thr, NULL);
+    if (loader_thr) pthread_join(loader_thr, NULL);
     gfx_shutdown();
     TTF_Quit(); SDL_Quit();
     unlink(PID_PATH); unlink(CTL_PATH); unlink(UI_PATH);
@@ -2655,26 +3399,27 @@ static void cleanup(void) {
 
 /* ============================ main ============================ */
 int main(int argc, char **argv) {
-    if (argc > 1 && !strcmp(argv[1], "--screentest")) {        /* ./vibe --screentest : try each way of turning the screen off */
+    if (argc > 1 && !strcmp(argv[1], "--screentest")) {
         load_buttons();
         setvbuf(stdout, NULL, _IONBF, 0);
-        printf("1/4 brightness through /dev/disp (what the stock OS does): dark for 4 s\n");
-        { int v = disp_get_brightness(); printf("   current brightness: %d\n", v); disp_set_brightness(0); sleep(4); disp_set_brightness(v > 0 ? v : bl_default); sleep(3); }
-        printf("2/4 backlight ioctl: dark for 4 s\n"); disp_backlight(0); sleep(4); disp_backlight(1); sleep(3);
-        printf("3/4 fb0 blank: dark for 4 s\n");
-        { FILE *f = fopen("/sys/class/graphics/fb0/blank", "w"); if (f) { fprintf(f, "4"); fclose(f); } else printf("   (no /sys/class/graphics/fb0/blank)\n"); }
+        printf("Testing /dev/disp safe screen-off (4 s)...\n");
+        int v = platform_disp_get_brightness();
+        printf("  current brightness: %d\n", v);
+        platform_disp_set_brightness(0);
         sleep(4);
-        { FILE *f = fopen("/sys/class/graphics/fb0/blank", "w"); if (f) { fprintf(f, "0"); fclose(f); } }
-        sleep(3);
-        printf("4/4 sysfs lcdbl brightness 0: note whether it is fully dark\n"); bl_write(0); sleep(4); bl_write(bl_default);
+        platform_disp_set_brightness(v > 0 ? v : bl_default);
         printf("done\n");
         return 0;
     }
     signal(SIGTERM, on_sig); signal(SIGINT, on_sig); signal(SIGPIPE, SIG_IGN);
+    signal(SIGSEGV, on_crash_sig); signal(SIGABRT, on_crash_sig);
+    signal(SIGBUS, on_crash_sig);  signal(SIGFPE, on_crash_sig);
     dbg = getenv("MP_DEBUG") != NULL || access("debug", F_OK) == 0;
     lib_init();
     load_buttons();
     themes_init(); settings_load();
+    platform_keep_awake_set(g_keep_awake_cfg);
+    engine_set_vu_enabled(platform_led_get_mode() == LED_MODE_VU);
     if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_TIMER) < 0) return 1;
     TTF_Init();
     ev_base = SDL_RegisterEvents(1);
@@ -2685,6 +3430,7 @@ int main(int argc, char **argv) {
     pthread_t ht; pthread_create(&ht, NULL, hotkey_main, NULL); pthread_detach(ht);
 
     if (gfx_init() < 0) { fprintf(stderr, "video init failed: %s\n", SDL_GetError()); unlink(PID_PATH); unlink(UI_PATH); return 1; }
+    platform_enter_foreground();
 
     mkdir("cache", 0755);
     const char *root = getenv("MUSIC_DIR"); if (!root) root = DEFAULT_MUSIC;
@@ -2695,11 +3441,13 @@ int main(int argc, char **argv) {
     pl_load();
 
     if (g_nsongs == 0) {
-        char m[600]; snprintf(m, sizeof m, "No music found in %s", root);
+        char m[600]; snprintf(m, sizeof m, TR("在 %s 中未找到音乐文件", "No music found in %s"), root);
         for (int done = 0; !done && !want_quit;) {
             SDL_SetRenderDrawColor(ren, 18, 18, 22, 255); SDL_RenderClear(ren);
             draw_text(F_L, m, W / 2, H / 2 - S(30), W - S(40), 1, WHITE);
-            draw_text(F_M, "Supported: MP3 FLAC OPUS OGG M4A WAV. Press any button to exit.", W / 2, H / 2 + S(20), W - S(40), 1, GRAY);
+            draw_text(F_M, TR("支持格式: MP3 FLAC OPUS OGG M4A WAV，按任意键退出",
+                              "Supported: MP3 FLAC OPUS OGG M4A WAV. Press any button to exit."),
+                      W / 2, H / 2 + S(20), W - S(40), 1, GRAY);
             SDL_RenderPresent(ren);
             SDL_Event e;
             if (SDL_WaitEventTimeout(&e, 1000) && (e.type == SDL_JOYBUTTONDOWN || e.type == SDL_KEYDOWN || e.type == SDL_QUIT)) done = 1;
@@ -2712,24 +3460,88 @@ int main(int argc, char **argv) {
     reset_roots();
     vs[0] = saved_root[0];
     if (engine_init() < 0) fprintf(stderr, "audio init failed: %s\n", SDL_GetError());
+    usbaudio_link_init();
+    if (usbaudio_link_daemon_alive() && g_usb_cfg.enabled) {
+        UsbLinkState ust;
+        usbaudio_link_get_state(&ust);
+        if (ust.connected && ust.card_index >= 1) {
+            apply_usb_audio_route(1);
+        }
+    }
     alog("==== start: %s", engine_audio_info());
     pthread_create(&loader_thr, NULL, loader_main, NULL);
 
     Uint32 last_draw = 0;
     while (!want_quit) {
-        int to = bg ? 2000 : screen_off ? 5000 : (any_held() || anim) ? 16 :
-                 (inflight > 0 || jq_n > 0) ? 20 : (on_dl() && dl_busy()) ? 200 : (scr == SCR_NOW && !sn.paused) ? (vis_mode ? vis_ms / 2 : 250) : 1000;
+        int scr_off = platform_is_screen_off();
+        int to = bg ? 2000 : scr_off ? (platform_keep_awake_get() ? 60 : 250) : (any_held() || anim) ? 16 :
+                 (inflight > 0 || jq_n > 0) ? 20 : (on_dl() && dl_busy()) ? 200 :
+                 (scr == SCR_NOW && !sn.paused) ? (vis_mode ? vis_ms / 2 : 250) :
+                 (platform_keep_awake_get() ? 80 : 1000);
         SDL_Event e;
         int got = SDL_WaitEventTimeout(&e, to);
         while (got) { process_event(&e); got = SDL_PollEvent(&e); }
         Uint32 now = SDL_GetTicks();
-        for (int d = 0; d < 4; d++) if (held[d] && now >= nextfire[d]) { nextfire[d] = now + 70; press(d); }
+
+        /* Exclusively-grabbed hardware power key (short = screen off/wake, long = confirm poweroff) */
+        if (!bg) {
+            PowerKeyEvent pkev = platform_powerkey_poll(now);
+            if (pkev == PWRKEY_SHORT_PRESS) {
+                if (platform_is_screen_off()) wake();
+                else screen_off_enter();
+            } else if (pkev == PWRKEY_LONG_PRESS) {
+                if (platform_is_screen_off()) wake();
+                if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
+                menu_open = 0;
+                g_poweroff_sel = 0;
+                g_poweroff_modal = 1;
+                dirty = 1;
+            }
+        }
+
+        for (int d = 0; d < 4; d++) if (held[d] && !platform_is_screen_off() && !platform_is_dim_mode() && now >= nextfire[d]) { nextfire[d] = now + 70; press(d); }
         if (loader_poll() && !bg) dirty = 1;
         { static time_t lm; time_t nm = time(NULL) / 60; if (nm != lm) { lm = nm; dirty = 1; } }
+
+        /* UsbAudioBrick daemon & DAC hotplug polling */
+        UsbHotplugEvent usb_ev = USB_HOTPLUG_NONE;
+        usbaudio_link_poll(now, platform_is_screen_off(), 0, &usb_ev);
+        if (usb_ev != USB_HOTPLUG_NONE) {
+            UsbLinkState ust;
+            usbaudio_link_get_state(&ust);
+            if (usb_ev == USB_HOTPLUG_CONNECTED) {
+                if (g_usb_cfg.enabled && g_usb_cfg.hotplug_mode >= USB_HOTPLUG_MODE_CONNECT_ONLY) {
+                    apply_usb_audio_route(0);
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), TR("已切换至 USB DAC: %.48s", "Switched to USB DAC: %.48s"),
+                             ust.card_name[0] ? ust.card_name : "USB Audio");
+                    ui_toast(msg);
+                }
+            } else if (usb_ev == USB_HOTPLUG_DISCONNECTED) {
+                if (g_usb_cfg.enabled) {
+                    int pause_on_unplug = (g_usb_cfg.hotplug_mode == USB_HOTPLUG_MODE_FULL);
+                    if (pause_on_unplug) resume_save();
+                    apply_usb_audio_route(pause_on_unplug);
+                    ui_toast(pause_on_unplug
+                             ? TR("USB 音频已拔出，已自动暂停", "USB DAC unplugged — paused")
+                             : TR("USB 音频已拔出，已切回内置扬声器", "USB DAC unplugged — built-in speaker"));
+                }
+                if (scr == SCR_USB_DAC_DETAIL) scr = SCR_USB_AUDIO;
+            } else if (usb_ev == USB_HOTPLUG_DAEMON_LOST) {
+                EngineAudioInfo ainfo;
+                engine_get_audio_info(&ainfo);
+                if (ainfo.using_usb) apply_usb_audio_route(0);
+                if (scr == SCR_USB_AUDIO || scr == SCR_USB_DAC_DETAIL) {
+                    scr = (g_usb_prev_scr == SCR_USB_AUDIO || g_usb_prev_scr == SCR_USB_DAC_DETAIL) ? SCR_GRID : g_usb_prev_scr;
+                }
+            }
+            dirty = 1;
+        }
+
         engine_snapshot(&sn);
         { static Uint32 last_diag; char dl[200], cs[96];
           if (audio_log && now - last_diag >= 1000) { last_diag = now;
-              if (engine_diag(dl, sizeof dl)) { cpu_state(cs, sizeof cs); alog("%s | screen=%s ui=%s idle=%us | %s", dl, screen_off ? "off" : "on", bg ? "background" : scr == SCR_NOW ? "now-playing" : "browse", (unsigned)((now - last_input) / 1000), cs); } } }
+              if (engine_diag(dl, sizeof dl)) { cpu_state(cs, sizeof cs); alog("%s | screen=%s ui=%s idle=%us | %s", dl, platform_is_screen_off() ? "off" : "on", bg ? "background" : scr == SCR_NOW ? "now-playing" : "browse", (unsigned)((now - last_input) / 1000), cs); } } }
         led_tick();
         if (sn.valid) rs_valid = 0;                    /* something else is playing now: the old resume point no longer applies */
         resume_tick();
@@ -2739,11 +3551,22 @@ int main(int argc, char **argv) {
         if (dl_new_files) { dl_new_files = 0; usb_dirty = 1; }
         if (toast_msg[0] && now - toast_t > 2600) { toast_msg[0] = 0; dirty = 1; }
         if (on_dl() && now - last_draw >= 250 && (dl_busy() || dl_flash[0])) dirty = 1;
-        if (!screen_off && dirty && ren) {
+        if (!platform_is_screen_off() && dirty && ren) {
             frame_no++;
             grid_layout();
-            if (scr == SCR_GRID) draw_browse(); else if (scr == SCR_SEARCH) draw_search(); else if (scr == SCR_EQ) draw_eq(); else if (scr == SCR_TAGS) draw_tags(); else if (scr == SCR_PLNAME) draw_plname(); else draw_now();
+            if (scr == SCR_GRID) draw_browse();
+            else if (scr == SCR_SEARCH) draw_search();
+            else if (scr == SCR_EQ) draw_eq();
+            else if (scr == SCR_TAGS) draw_tags();
+            else if (scr == SCR_PLNAME) draw_plname();
+            else if (scr == SCR_USB_AUDIO) draw_usb_audio();
+            else if (scr == SCR_USB_DAC_DETAIL) draw_usb_dac_detail();
+            else draw_now();
+            if (platform_is_dim_mode()) {
+                fill(0, 0, W, H, 0, 0, 0, platform_dim_overlay_alpha());
+            }
             if (menu_open) draw_menu();
+            if (g_poweroff_modal) draw_poweroff_modal();
             draw_toast();
             SDL_RenderPresent(ren);
             last_draw = now; dirty = 0;

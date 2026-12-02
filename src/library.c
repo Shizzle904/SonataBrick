@@ -259,7 +259,68 @@ done:
     if (sws) sws_freeContext(sws);
     if (fr) av_frame_free(&fr);
     if (cc) avcodec_free_context(&cc);
-    avformat_close_input(&fc);
+    if (fc) avformat_close_input(&fc);
+    if (ret != 0) {
+        /* Fallback: look for external cover image in the song's folder */
+        const char *sl = strrchr(path, '/');
+        if (sl && sl > path) {
+            char dir[512];
+            size_t dlen = (size_t)(sl - path);
+            if (dlen < sizeof(dir)) {
+                memcpy(dir, path, dlen);
+                dir[dlen] = '\0';
+                DIR *dp = opendir(dir);
+                if (dp) {
+                    char best_name[256] = "";
+                    int best_score = 9999;
+                    struct dirent *de;
+                    while ((de = readdir(dp)) != NULL) {
+                        const char *nm = de->d_name;
+                        if (nm[0] == '.') continue;
+                        const char *dot = strrchr(nm, '.');
+                        if (!dot || dot == nm) continue;
+                        const char *ext = dot + 1;
+                        int ext_rank = -1;
+                        if (!strcasecmp(ext, "jpg") || !strcasecmp(ext, "jpeg")) ext_rank = 0;
+                        else if (!strcasecmp(ext, "png"))  ext_rank = 1;
+                        else if (!strcasecmp(ext, "webp")) ext_rank = 2;
+                        else if (!strcasecmp(ext, "bmp"))  ext_rank = 3;
+                        if (ext_rank < 0) continue;
+
+                        char stem[192];
+                        size_t slen = (size_t)(dot - nm);
+                        if (slen >= sizeof(stem)) slen = sizeof(stem) - 1;
+                        memcpy(stem, nm, slen);
+                        stem[slen] = '\0';
+
+                        int name_rank = 6;
+                        if (!strcasecmp(stem, "cover")) name_rank = 0;
+                        else if (!strcasecmp(stem, "folder")) name_rank = 1;
+                        else if (!strcasecmp(stem, "front")) name_rank = 2;
+                        else if (!strcasecmp(stem, "album") || !strcasecmp(stem, "albumart") ||
+                                 !strcasecmp(stem, "albumartsmall") || !strcasecmp(stem, "artwork")) name_rank = 3;
+                        else if (!strcasecmp(stem, "thumb") || !strcasecmp(stem, "thumbnail") ||
+                                 !strcasecmp(stem, "disc") || !strcasecmp(stem, "cd") ||
+                                 !strcasecmp(stem, "jacket")) name_rank = 4;
+                        else if (!strncasecmp(stem, "cover", 5) || !strncasecmp(stem, "front", 5) ||
+                                 !strncasecmp(stem, "folder", 6) || !strncasecmp(stem, "album", 5)) name_rank = 5;
+
+                        int score = name_rank * 10 + ext_rank;
+                        if (score < best_score) {
+                            best_score = score;
+                            snprintf(best_name, sizeof(best_name), "%s", nm);
+                        }
+                    }
+                    closedir(dp);
+                    if (best_name[0]) {
+                        char cover_path[780];
+                        snprintf(cover_path, sizeof(cover_path), "%s/%s", dir, best_name);
+                        ret = img_load_file(cover_path, size, out);
+                    }
+                }
+            }
+        }
+    }
     return ret;
 }
 
