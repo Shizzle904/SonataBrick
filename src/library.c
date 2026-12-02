@@ -378,12 +378,13 @@ static AVStream *find_pic(AVFormatContext *fc) {
     return NULL;
 }
 
+static int frame_to_square(AVFrame *fr, int size, Img *out);
+static int img_load_file(const char *path, int size, Img *out);
+
 int art_extract(const char *path, int size, Img *out) {
     AVFormatContext *fc = NULL;
     AVCodecContext *cc = NULL;
     AVFrame *fr = NULL;
-    struct SwsContext *sws = NULL;
-    uint8_t *tmp = NULL, *px = NULL;
     int ret = -1, got = 0;
 
     if (avformat_open_input(&fc, path, NULL, NULL) < 0) return -1;
@@ -406,33 +407,9 @@ int art_extract(const char *path, int size, Img *out) {
         got = avcodec_receive_frame(cc, fr) >= 0;
         if (!got) { avcodec_send_packet(cc, NULL); got = avcodec_receive_frame(cc, fr) >= 0; }
     }
-    if (!got || fr->width <= 0 || fr->height <= 0 || fr->width > 4096 || fr->height > 4096 || size <= 0 || size > 2048) goto done;
-
-    int w = fr->width, h = fr->height, m = w < h ? w : h;
-    double k = (double)size / m;
-    int tw = (int)(w * k + 0.5), th = (int)(h * k + 0.5);
-    if (tw < size) tw = size;
-    if (th < size) th = size;
-    if (tw <= 0 || th <= 0 || (int64_t)tw * (int64_t)th > 16777216LL) goto done;
-    sws = sws_getContext(w, h, (enum AVPixelFormat)fr->format, tw, th, AV_PIX_FMT_RGBA,
-                         SWS_AREA, NULL, NULL, NULL);
-    if (!sws) goto done;
-    tmp = malloc((size_t)tw * th * 4);
-    px  = malloc((size_t)size * size * 4);
-    if (!tmp || !px) goto done;
-    uint8_t *dst[4] = { tmp, NULL, NULL, NULL };
-    int ls[4] = { tw * 4, 0, 0, 0 };
-    sws_scale(sws, (const uint8_t *const *)fr->data, fr->linesize, 0, h, dst, ls);
-    int x0 = (tw - size) / 2, y0 = (th - size) / 2;
-    for (int y = 0; y < size; y++) {
-        uint8_t *row = px + (size_t)y * size * 4;
-        memcpy(row, tmp + ((size_t)(y + y0) * tw + x0) * 4, (size_t)size * 4);
-        for (int x = 0; x < size; x++) row[x * 4 + 3] = 255;
-    }
-    out->px = px; out->size = size; px = NULL; ret = 0;
+    if (!got) goto done;
+    ret = frame_to_square(fr, size, out);
 done:
-    free(tmp); free(px);
-    if (sws) sws_freeContext(sws);
     if (fr) av_frame_free(&fr);
     if (cc) avcodec_free_context(&cc);
     if (fc) avformat_close_input(&fc);
@@ -680,7 +657,7 @@ static int frame_to_square(AVFrame *fr, int size, Img *out) {
     return 0;
 }
 
-int img_load_file(const char *path, int size, Img *out) {
+static int img_load_file(const char *path, int size, Img *out) {
     AVFormatContext *fc = NULL; AVCodecContext *cc = NULL; AVFrame *fr = NULL; AVPacket *pk = NULL;
     const AVCodec *c = NULL; int ret = -1, got = 0, si;
     if (avformat_open_input(&fc, path, NULL, NULL) < 0) return -1;

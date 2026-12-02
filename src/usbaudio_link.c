@@ -3,10 +3,10 @@
 #include "usbaudio_link.h"
 #include "cJSON.h"
 #include "i18n.h"
+#include "sysfs_util.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -19,6 +19,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#define USBLINK_MAX_BANDS     10
+#define USBLINK_BUILTIN_N     7
+#define USBLINK_CUSTOM_N      4
+#define USBLINK_MAX_PRESETS   (USBLINK_BUILTIN_N + USBLINK_CUSTOM_N)
+
 #define USBEQ_SHM_PATH     "/tmp/usbeq_params.bin"
 #define USBEQ_STATE_PATH   "/tmp/usbaudio_state.json"
 #define USBEQ_DAEMON_PID   "/tmp/usbaudio_daemon.pid"
@@ -28,9 +33,7 @@
 #define USBEQ_ABI_VER      1u
 
 enum {
-    EQ_TYPE_PK = 0,
-    EQ_TYPE_LS = 1,
-    EQ_TYPE_HS = 2
+    EQ_TYPE_PK = 0
 };
 
 enum {
@@ -135,38 +138,11 @@ static double clamp_d(double v, double lo, double hi) {
 }
 
 static char *read_whole_file(const char *path) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
-    long sz = ftell(fp);
-    if (sz <= 0 || sz > 512 * 1024) { fclose(fp); return NULL; }
-    rewind(fp);
-    char *buf = malloc((size_t)sz + 1);
-    if (!buf) { fclose(fp); return NULL; }
-    size_t n = fread(buf, 1, (size_t)sz, fp);
-    fclose(fp);
-    buf[n] = '\0';
-    return buf;
+    return file_read_all(path, 512 * 1024);
 }
 
 static int write_file_atomic(const char *path, const char *data) {
-    char tmp[384];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *fp = fopen(tmp, "wb");
-    if (!fp) return -1;
-    size_t len = strlen(data);
-    size_t w = fwrite(data, 1, len, fp);
-    int rc = fflush(fp);
-    fclose(fp);
-    if (w != len || rc != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    if (rename(tmp, path) != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
+    return file_write_atomic(path, data, strlen(data), 0);
 }
 
 static void fill_preset(LinkPreset *p, const char *id, const char *name,
@@ -755,48 +731,6 @@ int usbaudio_link_daemon_alive(void) {
     return g_state.daemon_alive ? 1 : 0;
 }
 
-int usbaudio_link_launch_daemon(void) {
-    if (!g_state.appdir[0]) {
-        if (!detect_installed_appdir(g_state.appdir, sizeof(g_state.appdir))) {
-            return -1;
-        }
-        g_state.app_installed = 1;
-    }
-
-    char script[320];
-    snprintf(script, sizeof(script), "%s/scripts/daemon.sh", g_state.appdir);
-    if (access(script, F_OK) != 0) {
-        return -1;
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-        execl("/bin/sh", "sh", script, "boot", (char *)NULL);
-        _exit(127);
-    }
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-
-    /* Wait briefly for state file to appear */
-    for (int i = 0; i < 15; i++) {
-        usbaudio_link_poll(0, 0, 1, NULL);
-        if (g_state.daemon_alive) return 0;
-        struct timespec ts = {0, 100000000L};
-        nanosleep(&ts, NULL);
-    }
-    usbaudio_link_poll(0, 0, 1, NULL);
-    return g_state.daemon_alive ? 0 : -1;
-}
-
 static volatile int g_launch_status = 0; /* 0=idle, 1=launching, 2=ok, 3=fail */
 static pthread_mutex_t g_launch_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1066,11 +1000,6 @@ int usbaudio_link_preset_count(void) {
 
 const char *usbaudio_link_preset_name(int idx) {
     return localized_preset_name(idx);
-}
-
-const char *usbaudio_link_preset_id(int idx) {
-    if (idx < 0 || idx >= g_preset_count) return "flat";
-    return g_presets[idx].id;
 }
 
 int usbaudio_link_set_eq_enabled(int enabled) {

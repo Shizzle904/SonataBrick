@@ -117,8 +117,8 @@ fi
 OUT=/work/dist/SonataBrick
 rm -rf /work/dist; mkdir -p "$OUT/fonts" "$OUT/bin"
 cp /tmp/vibe_usb "$OUT/vibe"
-cp pkg/launch.sh pkg/config.json pkg/icon.png pkg/ctl.sh pkg/buttons.ini pkg/usbmusic.sh pkg/themes.ini pkg/screentest.sh "$OUT/"
-chmod +x "$OUT/launch.sh" "$OUT/ctl.sh" "$OUT/usbmusic.sh" "$OUT/screentest.sh" "$OUT/vibe"
+cp pkg/launch.sh pkg/config.json pkg/icon.png pkg/ctl.sh pkg/buttons.ini pkg/usbmusic.sh pkg/themes.ini "$OUT/"
+chmod +x "$OUT/launch.sh" "$OUT/ctl.sh" "$OUT/usbmusic.sh" "$OUT/vibe"
 
 # Optional asset caching (skip re-downloading fonts/tools when already cached in build/assets)
 if [ "${SKIP_ASSETS:-0}" != "1" ]; then

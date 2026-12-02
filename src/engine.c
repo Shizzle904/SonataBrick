@@ -116,11 +116,9 @@ static volatile int     eq_z_reset;
 static pthread_mutex_t  eq_mu = PTHREAD_MUTEX_INITIALIZER;
 static float            eq_gain[EQ_BANDS];
 static double           eq_z[2][EQ_BANDS][2];
-static int              eq_rate = DEFAULT_OUT_RATE;
 
 static void eq_rebuild_for_rate_locked(int rate) {
     if (rate < 8000) rate = DEFAULT_OUT_RATE;
-    eq_rate = rate;
     EqSet *e = &eq_sets[1 - eq_cur];
     double maxg = 0.0;
     int na = 0;
@@ -184,7 +182,6 @@ void engine_set_master_gain(float gain) {
     if (gain > 1.0f) gain = 1.0f;
     master_gain = gain;
 }
-float engine_get_master_gain(void) { return master_gain; }
 
 void engine_set_stop_after(int mode, const char *album_name) {
     pthread_mutex_lock(&mu);
@@ -1430,8 +1427,6 @@ int engine_peek(int16_t *out, int frames) {
             out[i * 2]     = (int16_t)(q[i * 2] >> 16);
             out[i * 2 + 1] = (int16_t)(q[i * 2 + 1] >> 16);
         }
-    } else {
-        memcpy(out, raw, (size_t)n * 4);
     }
     return n;
 }

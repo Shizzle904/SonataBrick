@@ -4,9 +4,9 @@
 
 #include "platform.h"
 #include "i18n.h"
+#include "sysfs_util.h"
 
 #include <dirent.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
 #include <linux/input.h>
@@ -14,7 +14,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -26,12 +25,7 @@
 #define KEEP_AWAKE_MARKER "/tmp/vibe_keep_awake"
 
 static int sysread(const char *path, char *out, size_t n) {
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    if (!fgets(out, (int)n, f)) out[0] = '\0';
-    fclose(f);
-    out[strcspn(out, " \r\n")] = '\0';
-    return 1;
+    return sysfs_read_str(path, out, n);
 }
 
 /* ============================ System Daemon Pause / Resume ============================ */
@@ -194,10 +188,7 @@ static void panel_power(int on) {
     if (screen_backlight) disp_backlight(on);
 }
 
-void platform_set_display_opts(int use_ioctl, int use_backlight, int default_bl,
-                               const char *off_cmd, const char *on_cmd) {
-    (void)off_cmd;
-    (void)on_cmd;
+void platform_set_display_opts(int use_ioctl, int use_backlight, int default_bl) {
     screen_ioctl = use_ioctl != 0;
     screen_backlight = use_backlight != 0;
     if (default_bl > 0 && default_bl <= 255) bl_default = default_bl;
@@ -410,7 +401,7 @@ static int led_read_stock_switch(void) {
     return cached_val;
 }
 
-void platform_led_init(void) {
+static void platform_led_init(void) {
     char anim_buf[16] = "";
     led_has_frame = (access("/sys/class/led_anim/frame_hex", W_OK) == 0) ? 1 : 0;
     for (int z = 0; z < 4; z++) {
@@ -780,7 +771,7 @@ static void cpu_write_freq_range(int min_khz, int max_khz) {
     }
 }
 
-void platform_cpu_init(void) {
+static void platform_cpu_init(void) {
     if (cpu_inited) return;
     cpu_inited = 1;
     cpu_parse_avail_freqs();

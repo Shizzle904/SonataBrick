@@ -71,7 +71,6 @@ int   engine_has_active_eq(void);
 
 /* U1: Sleep timer master gain fade-out & end-of-track / end-of-album stop */
 void  engine_set_master_gain(float gain);     /* 0.0 .. 1.0 */
-float engine_get_master_gain(void);
 void  engine_set_stop_after(int mode, const char *album_name); /* 0=off, 1=after track, 2=after album */
 int   engine_consume_sleep_stop(void);        /* returns 1 once when boundary sleep stop fired */
 

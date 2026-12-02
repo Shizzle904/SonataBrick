@@ -116,7 +116,7 @@ def package_local_dist(nas_share):
     if os.path.exists(zip_path):
         os.remove(zip_path)
 
-    exec_names = {"vibe", "launch.sh", "ctl.sh", "usbmusic.sh", "screentest.sh", "yt-dlp", "qjs", "ffmpeg", "ffprobe"}
+    exec_names = {"vibe", "launch.sh", "ctl.sh", "usbmusic.sh", "yt-dlp", "qjs", "ffmpeg", "ffprobe"}
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for root, dirs, files in os.walk(local_dist):
             for dname in sorted(dirs):

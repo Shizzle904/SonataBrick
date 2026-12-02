@@ -4,8 +4,7 @@
 #include <SDL.h>
 
 /* Display / safe screen-off / dim night mode (/dev/disp ioctl, never fb0/blank) */
-void platform_set_display_opts(int use_ioctl, int use_backlight, int default_bl,
-                               const char *off_cmd, const char *on_cmd);
+void platform_set_display_opts(int use_ioctl, int use_backlight, int default_bl);
 void platform_set_dim_opts(int dim_bl, int overlay_alpha, int led_dim_pct);
 int  platform_disp_get_brightness(void);
 void platform_disp_set_brightness(int v);
@@ -25,7 +24,6 @@ typedef enum {
     LED_MODE_COUNT = 3
 } LedMode;
 
-void        platform_led_init(void);
 void        platform_led_shutdown(void);
 void        platform_led_set_mode(LedMode mode);
 LedMode     platform_led_get_mode(void);
@@ -44,7 +42,6 @@ typedef enum {
     CPU_MODE_COUNT
 } CpuMode;
 
-void        platform_cpu_init(void);
 void        platform_cpu_shutdown(void);
 void        platform_cpu_set_mode(CpuMode mode);
 CpuMode     platform_cpu_get_mode(void);

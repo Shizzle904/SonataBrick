@@ -14,12 +14,12 @@
 #include <poll.h>
 #include <time.h>
 #include <stdarg.h>
-#include <sys/ioctl.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <dirent.h>
 #include <zlib.h>
+#include "sysfs_util.h"
 #include "library.h"
 #include "engine.h"
 #include "browse.h"
@@ -860,8 +860,6 @@ static int loader_poll(void) {
 
 /* ============================ platform bits (delegated to platform.c) ============================ */
 static int bl_default = 128;
-static int screen_ioctl = 1, screen_backlight = 0;
-static int dim_brightness_cfg = 2, dim_overlay_alpha_cfg = 165, led_dim_scale_cfg = 15;
 
 /* ============================ input ============================ */
 enum { BT_UP, BT_DOWN, BT_LEFT, BT_RIGHT, BT_A, BT_B, BT_X, BT_Y, BT_L1, BT_R1, BT_SELECT, BT_START, BT_MENU, BT_L2, BT_R2, BT_COUNT };
@@ -875,7 +873,6 @@ typedef struct { unsigned mask; int hold, armed, fired; Uint32 t0; } Hotkey;
 static Hotkey hks[HK_N];
 static int jsmap[BT_COUNT] = { -1, -1, -1, -1, 1, 0, 3, 2, 4, 5, 6, 7, 8, -1, -1 };   /* /dev/input/js0 button numbers */
 static int audio_log = 0;
-static int led_screen_off = 0;    /* "LEDs dark while the screen is off" (buttons.ini) */
 static int start_dim = 0;         /* 1 = START directly enters Dim/Night mode; 0 = Shuffle/Album (long-press SELECT or MENU for Dim) */
 static int toast_on = 1, clock_12h = 0, vis_ms = 33;     /* vis_ms: milliseconds per visualizer frame */
 static int axis_l2 = 2, axis_r2 = 5;      /* L2/R2 triggers are analog axes on the Brick */
@@ -896,6 +893,9 @@ static void parse_hk(Hotkey *h, const char *v) {      /* "MENU+R1" or "MENU+SELE
 }
 
 static void load_buttons(void) {
+    int screen_ioctl = 1, screen_backlight = 0;
+    int dim_brightness_cfg = 2, dim_overlay_alpha_cfg = 165, led_dim_scale_cfg = 15;
+    int led_screen_off = 0;
     parse_hk(&hks[HK_PAUSE], "MENU+START");
     parse_hk(&hks[HK_NEXT],  "MENU+R1");
     parse_hk(&hks[HK_PREV],  "MENU+L1");
@@ -908,7 +908,6 @@ static void load_buttons(void) {
         line[strcspn(line, " \t")] = 0;
         if (!strcasecmp(line, "screen_ioctl")) { screen_ioctl = v; continue; }
         if (!strcasecmp(line, "screen_backlight")) { screen_backlight = v; continue; }
-        if (!strcasecmp(line, "screen_blank")) { /* never blank fb0 on Brick Stock OS */ continue; }
         if (!strcasecmp(line, "dim_brightness")) { dim_brightness_cfg = v; continue; }
         if (!strcasecmp(line, "dim_overlay_alpha")) { dim_overlay_alpha_cfg = v; continue; }
         if (!strcasecmp(line, "led_dim_scale")) { led_dim_scale_cfg = v; continue; }
@@ -918,8 +917,6 @@ static void load_buttons(void) {
         if (!strcasecmp(line, "vis_sync_ms"))  { engine_set_vis_sync(v); continue; }
         if (!strcasecmp(line, "vis_ms"))       { vis_ms = v < 16 ? 16 : v > 200 ? 200 : v; continue; }
         if (!strcasecmp(line, "clock_12h"))    { clock_12h = v; continue; }
-        if (!strcasecmp(line, "screen_off_cmd")) { /* disabled for security: /dev/disp ioctl handles screen off */ continue; }
-        if (!strcasecmp(line, "screen_on_cmd"))  { /* disabled for security: /dev/disp ioctl handles screen on */ continue; }
         if (!strncasecmp(line, "js_", 3)) { int i = bt_from_name(line + 3); if (i >= BT_A) jsmap[i] = v; continue; }
         if (!strcasecmp(line, "hk_pause")) { parse_hk(&hks[HK_PAUSE], val); continue; }
         if (!strcasecmp(line, "hk_next"))  { parse_hk(&hks[HK_NEXT], val);  continue; }
@@ -931,7 +928,7 @@ static void load_buttons(void) {
         int i = bt_from_name(line); if (i >= BT_A) jmap[i] = v;
     }
     fclose(f);
-    platform_set_display_opts(screen_ioctl, screen_backlight, bl_default, NULL, NULL);
+    platform_set_display_opts(screen_ioctl, screen_backlight, bl_default);
     platform_set_dim_opts(dim_brightness_cfg, dim_overlay_alpha_cfg, led_dim_scale_cfg);
     platform_led_set_screen_off_dark(led_screen_off);
 }
@@ -1161,7 +1158,6 @@ static const char *FONT_PATHS[] = {
     "fonts/font.otf",
     "fonts/font.ttf",
     "/mnt/SDCARD/Apps/SonataBrick/fonts/font.otf",
-    "/mnt/SDCARD/Apps/Vibe/fonts/font.otf",
     "/mnt/SDCARD/Apps/FileManager/res/DroidSansFallback.ttf",
     NULL
 };
@@ -1174,7 +1170,7 @@ static int gfx_init(void) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
     int w = 1024, h = 768; SDL_DisplayMode dm;
     if (SDL_GetCurrentDisplayMode(0, &dm) == 0) { w = dm.w; h = dm.h; }
-    win = SDL_CreateWindow("Vibe", 0, 0, w, h, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
+    win = SDL_CreateWindow("SonataBrick", 0, 0, w, h, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
     if (!win) return -1;
     ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
@@ -1907,7 +1903,7 @@ static void sync_builtin_eq_bypass(void) {
 /* ---------- browse model: tabs + drill-down views ---------- */
 enum { VK_ALBUMS, VK_ARTISTS, VK_SONGS, VK_FOLDERS, VK_ARTIST_ALBUMS, VK_ALBUM_SONGS, VK_DOWNLOAD, VK_PLAYLISTS, VK_PL_SONGS };
 #define NTABS 6                                            /* Albums, Artists, Songs, Folders, Playlists, Download */
-typedef struct { int kind, param, sel, top; float fy, ox, oy; int has_o; int csel, psel; float camt, pamt; } View;   /* fy = animated scroll row, ox/oy = animated selection */
+typedef struct { int kind, param, sel, top; float fy, oy; int has_o; int csel, psel; float camt, pamt; } View;   /* fy = animated scroll row, oy = animated list selection */
 static View vs[8], saved_root[NTABS];
 static void reset_roots(void) {
     saved_root[0] = (View){ VK_ALBUMS, 0, 0, 0 };
@@ -2002,10 +1998,7 @@ static void bat_update(void) {
 }
 static int wifi_on, wifi_link, bt_on; static Uint32 radio_t;
 static int sysread(const char *path, char *out, size_t n) {
-    FILE *f = fopen(path, "r"); if (!f) return 0;
-    if (!fgets(out, (int)n, f)) out[0] = 0;
-    fclose(f); out[strcspn(out, " \r\n")] = 0;
-    return 1;
+    return sysfs_read_str(path, out, n);
 }
 /* Wi-Fi / Bluetooth state from rfkill (enabled) and the network interface (connected). Checked every few seconds. */
 static void radio_update(void) {
@@ -2546,10 +2539,10 @@ static void seek_queue_delta(double delta) {
     g_seek_last_ms = SDL_GetTicks();
     dirty = 1;
 }
-static void seek_commit_if_due(Uint32 now, int force) {
+static void seek_commit_if_due(Uint32 now) {
     if (!g_seek_pending) return;
     if (!sn.valid || sn.song != g_seek_song) { g_seek_pending = 0; return; }
-    if (!force && (now - g_seek_last_ms) < 300u) return;
+    if ((now - g_seek_last_ms) < 300u) return;
     double delta = g_seek_target - sn.elapsed;
     g_seek_pending = 0;
     engine_seek(delta);
@@ -3131,7 +3124,7 @@ static const char *KB[3][4] = {
     { "1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm._/" },
     { "1234567890", "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM._/" },
     { "!@#$%^&*()", "[]{}<>|\\~`", ":;'\"?=+,.-", "/_:&%#@$()" } };
-enum { KR_NONE, KR_CHANGED, KR_SUBMIT, KR_CANCEL, KR_LEFT, KR_RIGHT };
+enum { KR_NONE, KR_CHANGED, KR_SUBMIT, KR_CANCEL, KR_RIGHT };
 
 static void key_rgb(int *r, int *g, int *b) {
     int br, bg_, bb; theme_rgb(1, 0, 0, 0, &br, &bg_, &bb);
@@ -3202,7 +3195,7 @@ static int kbd_press(Kbd *k, int bt, int edges) {
     if (k->cur < 0) k->cur = 0;
     int rowlen = k->y == 4 ? 5 : 10;
     switch (bt) {
-    case BT_LEFT:  if (k->x > 0) k->x--; else if (edges) return KR_LEFT; else k->x = rowlen - 1; break;
+    case BT_LEFT:  if (k->x > 0) k->x--; else k->x = rowlen - 1; break;
     case BT_RIGHT: if (k->x < rowlen - 1) k->x++; else if (edges) return KR_RIGHT; else k->x = 0; break;
     case BT_UP:    if (k->y == 0) { k->y = 4; k->x /= 2; } else if (k->y == 4) { k->y = 3; k->x *= 2; } else k->y--; break;
     case BT_DOWN:  if (k->y == 3) { k->y = 4; k->x /= 2; } else if (k->y == 4) { k->y = 0; k->x *= 2; } else k->y++; break;
@@ -3228,7 +3221,6 @@ static int kbd_press(Kbd *k, int bt, int edges) {
 /* ---------- playlist name screen (SCR_PLNAME) ---------- */
 static Kbd plkb; static int plname_song = -1, plname_ret = SCR_GRID;
 static void plname_open(int song, int ret) { memset(&plkb, 0, sizeof plkb); plname_song = song; plname_ret = ret; scr = SCR_PLNAME; }
-static void draw_footer(const char *hint);
 static void draw_plname(void) {
     int bgr, bgg, bgb; theme_rgb(0, 0, 0, 0, &bgr, &bgg, &bgb);
     anim = 0; glow_target(pick_color(0x00DCFF)); glow_step();
@@ -3246,12 +3238,7 @@ static void plname_press(int bt) {
     if (r != KR_SUBMIT) return;
     char name[64]; const char *a = plkb.text; while (*a == ' ') a++;
     snprintf(name, sizeof name, "%s", a);
-    size_t n = strlen(name);
-    if (n > 0) {                                                       /* a 63-byte cut may have split the last character: drop it */
-        size_t q = n - 1; while (q > 0 && ((unsigned char)name[q] & 0xC0) == 0x80) q--;
-        unsigned char lead = (unsigned char)name[q]; size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
-        if (q + need > n) { name[q] = 0; n = q; }
-    }
+    size_t n = utf8_trim_incomplete(name, strlen(name));
     while (n > 0 && name[n - 1] == ' ') name[--n] = 0;
     if (!name[0]) { ui_toast(TR("请先输入歌单名称", "Type a name first")); return; }
     int pi = pl_new(name);
@@ -3796,9 +3783,7 @@ static void sub_build_items(int which) {
         sub_ids[sub_n++] = M_KEEP_AWAKE;
         sub_ids[sub_n++] = M_ECO;
         sub_ids[sub_n++] = M_CPU;
-#ifndef NO_USB
         sub_ids[sub_n++] = M_USB_MTP;
-#endif
     }
     if (sub_sel >= sub_n) sub_sel = sub_n > 0 ? sub_n - 1 : 0;
     if (sub_sel < 0) sub_sel = 0;
@@ -5668,8 +5653,8 @@ static void resume_tick(void) {                       /* save on song/pause chan
 static void on_sig(int s) { (void)s; want_quit = 1; }
 
 static void on_crash_sig(int sig) {
-    char buf[48] = "[VIBE] FATAL SIGNAL ";
-    int n = 20;
+    char buf[48] = "[SonataBrick] FATAL SIGNAL ";
+    int n = 27;
     if (sig >= 10) buf[n++] = (char)('0' + (sig / 10) % 10);
     buf[n++] = (char)('0' + (sig % 10));
     buf[n++] = '\n';
@@ -5863,18 +5848,7 @@ static void sleep_tick(Uint32 now) {
 
 /* ============================ main ============================ */
 int main(int argc, char **argv) {
-    if (argc > 1 && !strcmp(argv[1], "--screentest")) {
-        load_buttons();
-        setvbuf(stdout, NULL, _IONBF, 0);
-        printf("Testing /dev/disp safe screen-off (4 s)...\n");
-        int v = platform_disp_get_brightness();
-        printf("  current brightness: %d\n", v);
-        platform_disp_set_brightness(0);
-        sleep(4);
-        platform_disp_set_brightness(v > 0 ? v : bl_default);
-        printf("done\n");
-        return 0;
-    }
+    (void)argc; (void)argv;
     signal(SIGTERM, on_sig); signal(SIGINT, on_sig); signal(SIGPIPE, SIG_IGN);
     signal(SIGSEGV, on_crash_sig); signal(SIGABRT, on_crash_sig);
     signal(SIGBUS, on_crash_sig);  signal(SIGFPE, on_crash_sig);
@@ -6042,7 +6016,7 @@ int main(int argc, char **argv) {
 
         engine_snapshot(&sn);
         sleep_tick(now);
-        seek_commit_if_due(now, 0);
+        seek_commit_if_due(now);
         { static Uint32 last_diag; char dl[200], cs[96];
           if (audio_log && now - last_diag >= 1000) { last_diag = now;
               if (engine_diag(dl, sizeof dl)) { cpu_state(cs, sizeof cs); alog("%s | screen=%s ui=%s idle=%us | %s", dl, platform_is_screen_off() ? "off" : "on", bg ? "background" : scr == SCR_NOW ? "now-playing" : "browse", (unsigned)((now - last_input) / 1000), cs); } } }

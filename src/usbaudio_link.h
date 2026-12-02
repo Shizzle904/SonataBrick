@@ -9,10 +9,6 @@ extern "C" {
 
 #define USBLINK_MAX_RATES     16
 #define USBLINK_MAX_ALTSETS   8
-#define USBLINK_MAX_BANDS     10
-#define USBLINK_BUILTIN_N     7
-#define USBLINK_CUSTOM_N      4
-#define USBLINK_MAX_PRESETS   (USBLINK_BUILTIN_N + USBLINK_CUSTOM_N)
 
 typedef enum {
     USB_HOTPLUG_NONE = 0,
@@ -78,7 +74,6 @@ void        usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
 
 int         usbaudio_link_app_installed(void);
 int         usbaudio_link_daemon_alive(void);
-int         usbaudio_link_launch_daemon(void);
 /* U5: Non-blocking async daemon launch (status: 0 idle, 1 launching, 2 ok, 3 failed) */
 int         usbaudio_link_launch_daemon_async(void);
 int         usbaudio_link_launch_status(int consume_done);
@@ -119,7 +114,6 @@ int         usbaudio_link_is_eq_ready(const UsbLinkConfig *cfg);
 
 int         usbaudio_link_preset_count(void);
 const char *usbaudio_link_preset_name(int idx);
-const char *usbaudio_link_preset_id(int idx);
 
 int         usbaudio_link_set_eq_enabled(int enabled);
 int         usbaudio_link_select_preset(int preset_idx);

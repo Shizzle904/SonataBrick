@@ -5,7 +5,6 @@
  */
 #define _GNU_SOURCE
 #include "dl.h"
-#include "library.h"
 #include "i18n.h"
 #include <pthread.h>
 #include <stdio.h>
@@ -26,7 +25,7 @@ extern char **environ;
 volatile int dl_new_files;
 
 static char app_dir[400], out_dir[460], bin_dir[420], cache_dir[420];
-static char cacert_p[440], ytdlp[440], ffmpeg_p[440], qjs_p[440], qjs_opt[460], path_env[900];
+static char ytdlp[440], ffmpeg_p[440], qjs_p[440], qjs_opt[460], path_env[900];
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static pid_t active_pgids[8];             /* tracked process groups (download / search / update) */
@@ -146,7 +145,6 @@ void dl_init(const char *app, const char *music_root) {
     snprintf(ytdlp, sizeof ytdlp, "%s/yt-dlp", bin_dir);
     snprintf(ffmpeg_p, sizeof ffmpeg_p, "%s/ffmpeg", bin_dir);
     snprintf(qjs_p, sizeof qjs_p, "%s/qjs", bin_dir);
-    snprintf(cacert_p, sizeof cacert_p, "%s/cacert.pem", bin_dir);
     snprintf(qjs_opt, sizeof qjs_opt, "quickjs:%s", qjs_p);
     const char *op = getenv("PATH");
     snprintf(path_env, sizeof path_env, "PATH=%s:%s", bin_dir, op ? op : "/usr/bin:/bin");

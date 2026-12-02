@@ -109,7 +109,7 @@ def main():
     verify_cmd = f"""
 set -e
 cd '{REMOTE_APP}'
-chmod +x ./vibe ./launch.sh ./ctl.sh ./usbmusic.sh ./screentest.sh 2>/dev/null || true
+chmod +x ./vibe ./launch.sh ./ctl.sh ./usbmusic.sh 2>/dev/null || true
 sha256sum ./vibe ./launch.sh
 LD_LIBRARY_PATH="/usr/trimui/lib:$PWD/lib" /lib/ld-linux-aarch64.so.1 --list ./vibe || true
 """

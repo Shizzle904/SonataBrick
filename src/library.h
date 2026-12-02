@@ -23,7 +23,6 @@ typedef struct { uint8_t *px; int size; } Img;
 /* Extracts the song's own embedded art, center-cropped to size x size RGBA.
    Returns 0 on success. Caller frees out->px. Thread-safe. */
 int  art_extract(const char *path, int size, Img *out);
-int  img_load_file(const char *path, int size, Img *out);   /* a .jpg/.png/.webp file, centre-cropped square, RGBA */
 
 /* ---- tag editing ---- */
 typedef struct { char title[256], artist[256], album[256], albumartist[256], track[16], date[32], genre[128]; } Tags;

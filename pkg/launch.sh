@@ -4,7 +4,7 @@ APPDIR="$(dirname "$0")"
 cd "$APPDIR" || exit 1
 export LD_LIBRARY_PATH="/usr/trimui/lib:$APPDIR/lib:$LD_LIBRARY_PATH"
 export SDL_NOMOUSE=1
-chmod +x ./vibe ./ctl.sh ./usbmusic.sh ./screentest.sh 2>/dev/null || true
+chmod +x ./vibe ./ctl.sh ./usbmusic.sh 2>/dev/null || true
 
 CTL=/tmp/vibe.ctl
 PIDF=/tmp/vibe.pid
