@@ -491,7 +491,7 @@ void platform_led_update(SDL_Color accent, float vu_l, float vu_r, int playing,
     }
 
     int want_off = (led_cfg_mode == LED_MODE_OFF) ||
-                   (g_screen_off && (led_screen_off_dark || platform_eco_get_mode() == ECO_MODE_EXTREME));
+                   (g_screen_off && platform_eco_get_mode() == ECO_MODE_EXTREME);
     if (want_off) {
         if (led_hw_state != 2) {
             led_hw_state = 2;

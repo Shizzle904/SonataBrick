@@ -1289,13 +1289,13 @@ static void draw_browse(void) {
     fill(0, H - S(40), W, S(40), br, bg_, bb, 255);
     fill(0, H - S(40), W, 1, (int)gcol[0], (int)gcol[1], (int)gcol[2], 110);
     draw_text(F_S, v->kind == VK_PL_SONGS
-        ? TR("A 播放   B 返回   START 随机播歌单   X 移除歌曲   Y 正在播放   SELECT 息屏   MENU 菜单",
-             "A Play   B Back   START Shuffle playlist   X Remove song   Y Now playing   SELECT Screen off   MENU Options")
+        ? TR("A 播放   B 返回   START 暗屏   X 移除歌曲   Y 正在播放   SELECT 息屏   MENU 菜单",
+             "A Play   B Back   START Dim   X Remove song   Y Now playing   SELECT Screen off   MENU Options")
         : vd == 0
-        ? TR("A 打开/播放   L1/R1 切页   START 全部随机   X 随机开关   Y 正在播放   SELECT 息屏   MENU 菜单",
-             "A Open/Play   L1/R1 Tabs   START Shuffle all   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options")
-        : TR("A 打开/播放   B 返回   START 全部随机   X 随机开关   Y 正在播放   SELECT 息屏   MENU 菜单",
-             "A Open/Play   B Back   START Shuffle all   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options"),
+        ? TR("A 打开/播放   L1/R1 切页   START 暗屏   X 随机开关   Y 正在播放   SELECT 息屏   MENU 菜单",
+             "A Open/Play   L1/R1 Tabs   START Dim   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options")
+        : TR("A 打开/播放   B 返回   START 暗屏   X 随机开关   Y 正在播放   SELECT 息屏   MENU 菜单",
+             "A Open/Play   B Back   START Dim   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options"),
         W / 2, H - S(30), W - S(20), 1, DIM);
 }
 
@@ -1429,8 +1429,8 @@ static void draw_now(void) {
     const char *vn[4] = { TR("关闭", "Off"), TR("频谱", "Bars"), TR("波形", "Wave"), TR("圆环", "Circle") };
     char hint[240];
     snprintf(hint, sizeof hint,
-             TR("A 暂停   L1/R1 切歌   左右 快进退   L2/R2 动效: %s   X 随机   Y 循环   START 专辑   B 返回",
-                "A Pause   L1/R1 Track   Left/Right Seek   L2/R2 Visualizer: %s   X Shuffle   Y Repeat   START Album   B Back"),
+             TR("A 暂停   L1/R1 切歌   左右 快进退   L2/R2 动效: %s   X 随机   Y 循环   START 暗屏   B 返回",
+                "A Pause   L1/R1 Track   Left/Right Seek   L2/R2 Visualizer: %s   X Shuffle   Y Repeat   START Dim   B Back"),
              vn[vis_mode]);
     draw_text(F_S, hint, W / 2, H - S(26), W - S(20), 1, DIM);
 }
@@ -1473,10 +1473,10 @@ static void draw_playlists(View *v, int n) {
         if (sel) glow_rect(x - S(8), y, w + S(16), rowh - S(10));
     }
     draw_footer(v->sel == 0
-        ? TR("A 新建   L1/R1 切页   START 全部随机   Y 正在播放   SELECT 息屏   MENU 菜单",
-             "A Create   L1/R1 Tabs   START Shuffle all   Y Now playing   SELECT Screen off   MENU Options")
-        : TR("A 打开   X 删除   L1/R1 切页   START 全部随机   Y 正在播放   SELECT 息屏   MENU 菜单",
-             "A Open   X Delete   L1/R1 Tabs   START Shuffle all   Y Now playing   SELECT Screen off   MENU Options"));
+        ? TR("A 新建   L1/R1 切页   START 暗屏   Y 正在播放   SELECT 息屏   MENU 菜单",
+             "A Create   L1/R1 Tabs   START Dim   Y Now playing   SELECT Screen off   MENU Options")
+        : TR("A 打开   X 删除   L1/R1 切页   START 暗屏   Y 正在播放   SELECT 息屏   MENU 菜单",
+             "A Open   X Delete   L1/R1 Tabs   START Dim   Y Now playing   SELECT Screen off   MENU Options"));
     draw_header(v, n);
 }
 static void draw_title_header(const char *title, const char *right) {
@@ -3094,7 +3094,7 @@ static void press(int bt) {
         if (bt == BT_B || bt == BT_MENU || bt == BT_START) {
             g_dim_last_a_ms = 0;
             set_dim_mode_with_eq(0);
-            ui_toast(TR("已退出暗夜模式", "Dim Mode Off"));
+            ui_toast(TR("已退出暗屏模式", "Dim Mode Off"));
         } else if (bt == BT_A) {
             Uint32 now = SDL_GetTicks();
             if (g_dim_last_a_ms != 0 && (now - g_dim_last_a_ms) <= 450u) {
@@ -3104,7 +3104,7 @@ static void press(int bt) {
                 ui_toast(s.paused ? TR("已暂停", "Paused") : TR("继续播放", "Playing"));
             } else {
                 g_dim_last_a_ms = now;
-                ui_toast(TR("再按一次 A 暂停/继续 (B 退出暗夜)", "Press A again to pause/play (B exit dim)"));
+                ui_toast(TR("再按一次 A 暂停/继续 (START 退出暗屏)", "Press A again to pause/play (START exit dim)"));
             }
         }
         return;
@@ -3112,6 +3112,11 @@ static void press(int bt) {
     if (menu_open) { if (theme_open) theme_press(bt); else if (pick_open) pick_press(bt); else menu_press(bt); return; }
     if (bt == BT_MENU && scr != SCR_USB_AUDIO && scr != SCR_USB_DAC_DETAIL) { open_menu(); return; }
     if (bt == BT_SELECT) { screen_off_enter(); return; }
+    if (bt == BT_START && (scr == SCR_NOW || (scr == SCR_GRID && !(vd == 0 && vs[0].kind == VK_DOWNLOAD && ds != DS_HOME)))) {
+        set_dim_mode_with_eq(1);
+        ui_toast(TR("已进入暗屏模式 (双击 A 暂停 / START 退出)", "Dim Mode On (2xA Pause / START Exit)"));
+        return;
+    }
     if (scr == SCR_GRID) browse_press(bt);
     else if (scr == SCR_SEARCH) search_press(bt);
     else if (scr == SCR_EQ) eq_press(bt);
