@@ -5,6 +5,7 @@
  */
 #define _GNU_SOURCE
 #include "dl.h"
+#include "proc_spawn.h"
 #include "i18n.h"
 #include <pthread.h>
 #include <stdio.h>
@@ -12,15 +13,9 @@
 #include <string.h>
 #include <ctype.h>
 #include <unistd.h>
-#include <signal.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <stdarg.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <sys/statvfs.h>
-
-extern char **environ;
 
 volatile int dl_new_files;
 
@@ -28,30 +23,7 @@ static char app_dir[400], out_dir[460], bin_dir[420], cache_dir[420];
 static char ytdlp[440], ffmpeg_p[440], qjs_p[440], qjs_opt[460], path_env[900];
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-static pid_t active_pgids[8];             /* tracked process groups (download / search / update) */
 static int quitting;
-
-static void pgid_track_add(pid_t pgid) {
-    if (pgid <= 0) return;
-    pthread_mutex_lock(&mu);
-    int q = quitting;
-    if (!q) {
-        for (size_t i = 0; i < sizeof(active_pgids) / sizeof(active_pgids[0]); i++) {
-            if (active_pgids[i] == 0) { active_pgids[i] = pgid; break; }
-        }
-    }
-    pthread_mutex_unlock(&mu);
-    if (q) kill(-pgid, SIGTERM);
-}
-
-static void pgid_track_del(pid_t pgid) {
-    if (pgid <= 0) return;
-    pthread_mutex_lock(&mu);
-    for (size_t i = 0; i < sizeof(active_pgids) / sizeof(active_pgids[0]); i++) {
-        if (active_pgids[i] == pgid) { active_pgids[i] = 0; break; }
-    }
-    pthread_mutex_unlock(&mu);
-}
 
 static DlResult results[DL_MAXRES]; static int nres, search_state;
 static DlJob jobs[DL_MAXJOB]; static int njobs, next_job, worker_started;
@@ -72,6 +44,7 @@ static void dl_log(const char *fmt, ...) {            /* <app folder>/dl.log: wh
     va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
     fputc('\n', f); fclose(f);
 }
+
 static int exists(const char *p) { return access(p, X_OK) == 0 || access(p, R_OK) == 0; }
 int dl_available(void) { return exists(ytdlp) && exists(ffmpeg_p) && exists(qjs_p); }
 
@@ -81,6 +54,7 @@ static void trim(char *s) {
     char *p = s; while (*p == ' ' || *p == '\t') p++;
     if (p != s) memmove(s, p, strlen(p) + 1);
 }
+
 static void urlenc(const char *s, char *o, size_t n) {
     size_t k = 0;
     for (; *s && k + 4 < n; s++) {
@@ -90,45 +64,6 @@ static void urlenc(const char *s, char *o, size_t n) {
         else k += (size_t)snprintf(o + k, n - k, "%%%02X", c);
     }
     o[k] = 0;
-}
-
-/* Runs argv, calling cb for every output line (stdout+stderr). Returns the exit code, or -1. */
-static int spawn_lines(const char *const *argv, void (*cb)(const char *line, void *ctx), void *ctx) {
-    int pfd[2];
-    if (pipe2(pfd, O_CLOEXEC)) return -1;
-    /* clean environment: no LD_LIBRARY_PATH (the stock libs must not shadow yt-dlp's bundled ones) */
-    size_t ne = 0; while (environ[ne]) ne++;
-    char **envp = malloc((ne + 6) * sizeof(char *));
-    if (!envp) { close(pfd[0]); close(pfd[1]); return -1; }
-    size_t k = 0;
-    for (size_t i = 0; i < ne; i++)
-        if (strncmp(environ[i], "LD_LIBRARY_PATH=", 16) && strncmp(environ[i], "LD_PRELOAD=", 11) && strncmp(environ[i], "PATH=", 5) &&
-            strncmp(environ[i], "TMPDIR=", 7) && strncmp(environ[i], "PYTHONHOME=", 11)) envp[k++] = environ[i];
-    envp[k++] = path_env; envp[k++] = "TMPDIR=/tmp"; envp[k++] = "LANG=C.UTF-8"; envp[k] = NULL;
-    pid_t pid = fork();
-    if (pid < 0) { close(pfd[0]); close(pfd[1]); free(envp); return -1; }
-    if (pid == 0) {
-        setsid();
-        dup2(pfd[1], 1); dup2(pfd[1], 2);
-        close(pfd[0]); close(pfd[1]);
-        execve(argv[0], (char *const *)argv, envp);
-        _exit(127);
-    }
-    close(pfd[1]);
-    free(envp);
-    pgid_track_add(pid);
-    FILE *f = fdopen(pfd[0], "r");
-    if (!f) close(pfd[0]);
-    char buf[1200];
-    while (f && fgets(buf, sizeof buf, f)) {
-        buf[strcspn(buf, "\r\n")] = 0;
-        cb(buf, ctx);
-    }
-    if (f) fclose(f);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    pgid_track_del(pid);
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
 #define COMMON_ARGS(a, n) \
@@ -148,6 +83,7 @@ void dl_init(const char *app, const char *music_root) {
     snprintf(qjs_opt, sizeof qjs_opt, "quickjs:%s", qjs_p);
     const char *op = getenv("PATH");
     snprintf(path_env, sizeof path_env, "PATH=%s:%s", bin_dir, op ? op : "/usr/bin:/bin");
+    dl_proc_set_path_env(path_env);
     char tmp[480];
     snprintf(tmp, sizeof tmp, "%s/cache", app); mkdir(tmp, 0755);
     mkdir(cache_dir, 0755);
@@ -156,20 +92,11 @@ void dl_init(const char *app, const char *music_root) {
 }
 
 void dl_shutdown(void) {
-    pid_t pgids[8];
-    int n_pgids = 0;
     pthread_mutex_lock(&mu);
     quitting = 1;
     pthread_cond_broadcast(&cv);
-    for (size_t i = 0; i < sizeof(active_pgids) / sizeof(active_pgids[0]); i++) {
-        if (active_pgids[i] > 0) pgids[n_pgids++] = active_pgids[i];
-    }
     pthread_mutex_unlock(&mu);
-    for (int i = 0; i < n_pgids; i++) kill(-pgids[i], SIGTERM);
-    if (n_pgids > 0) {
-        usleep(200000);
-        for (int i = 0; i < n_pgids; i++) kill(-pgids[i], SIGKILL);
-    }
+    dl_proc_shutdown_all();
 }
 
 /* ---------------- search ---------------- */
@@ -202,7 +129,7 @@ static int run_search(const char *target, int gen) {
     a[n++] = "--flat-playlist"; a[n++] = "--playlist-end"; a[n++] = "20";
     a[n++] = "--print"; a[n++] = "%(id)s\t%(title)s\t%(uploader,creator,artist)s\t%(channel,uploader)s\t%(duration)s";
     a[n++] = target; a[n] = NULL;
-    return spawn_lines(a, search_line, &gen);
+    return dl_proc_spawn_lines(a, search_line, &gen);
 }
 
 typedef struct { char *q; int gen; } SearchArg;
@@ -242,7 +169,11 @@ void dl_search_start(const char *query) {
     sa->gen = search_gen;
     pthread_mutex_unlock(&mu);
     pthread_t t;
-    if (pthread_create(&t, NULL, search_thread, sa)) { free(sa->q); free(sa); pthread_mutex_lock(&mu); busy_search = 0; search_state = 3; pthread_mutex_unlock(&mu); return; }
+    if (pthread_create(&t, NULL, search_thread, sa)) {
+        free(sa->q); free(sa);
+        pthread_mutex_lock(&mu); busy_search = 0; search_state = 3; pthread_mutex_unlock(&mu);
+        return;
+    }
     pthread_detach(t);
 }
 
@@ -261,6 +192,7 @@ int dl_get_results(DlResult *out, int max, int *state) {
 enum { F_OTHER, F_UPDATE, F_NETWORK, F_UNAVAILABLE };
 
 static int has(const char *low, const char *const *list) { for (; *list; list++) if (strstr(low, *list)) return 1; return 0; }
+
 /* Sorts one of yt-dlp's error messages. The order matters: rate limits look like "unavailable ... try again later". */
 static int classify(const char *msg) {
     char low[400]; size_t i = 0;
@@ -279,6 +211,7 @@ static int classify(const char *msg) {
     if (has(low, upd)) return F_UPDATE;
     return F_OTHER;
 }
+
 static void fail_text(int cls, const char *raw, char *out, size_t n) {
     switch (cls) {
     case F_NETWORK:     snprintf(out, n, TR("网络异常 - 请检查 Wi-Fi 是否开启 (%.90s)", "Network problem - is Wi-Fi on? (%.90s)"), raw); break;
@@ -302,6 +235,7 @@ static void job_fail(int ji, const char *raw) {                /* mu held */
     fail_text(cls, raw, t, sizeof t);
     jobs[ji].state = 3; snprintf(jobs[ji].msg, sizeof jobs[ji].msg, "%.159s", t);
 }
+
 static double num(const char *s) { char *e; double v = strtod(s, &e); return e == s ? 0 : v; }
 
 static void batch_line(const char *line, void *ctx) {
@@ -325,12 +259,14 @@ static void batch_line(const char *line, void *ctx) {
         snprintf(id, sizeof id, "%.11s", line + 7);
         const char *base = path ? strrchr(path, '/') : NULL;
         if (b->solo >= 0) {
-            b->done_n++; jobs[b->solo].pct = 100; snprintf(jobs[b->solo].msg, sizeof jobs[0].msg, TR("已保存 %d 首", "%d saved"), b->done_n); dl_new_files = 1;
+            b->done_n++; jobs[b->solo].pct = 100; snprintf(jobs[b->solo].msg, sizeof jobs[0].msg, TR("已保存 %d 首", "%d saved"), b->done_n);
+            __atomic_store_n(&dl_new_files, 1, __ATOMIC_RELEASE);
         } else {
             int k = batch_find(b, id);
             if (k >= 0 && !b->settled[k]) {
                 b->settled[k] = 1; DlJob *j = &jobs[b->idx[k]];
-                j->state = 2; j->pct = 100; snprintf(j->msg, sizeof j->msg, TR("已保存: %s", "Saved: %s"), base ? base + 1 : "Music/Downloads"); dl_new_files = 1;
+                j->state = 2; j->pct = 100; snprintf(j->msg, sizeof j->msg, TR("已保存: %s", "Saved: %s"), base ? base + 1 : "Music/Downloads");
+                __atomic_store_n(&dl_new_files, 1, __ATOMIC_RELEASE);
             }
         }
     } else if (!strncmp(line, "ERROR:", 6)) {
@@ -398,7 +334,7 @@ static int run_batch(Batch *b, const char *playlist_url) {
     a[n++] = "--print"; a[n++] = "after_move:MPDONE %(id)s %(filepath)s";
     if (playlist_url) a[n++] = playlist_url; else { a[n++] = "--batch-file"; a[n++] = batchfile; }
     a[n] = NULL;
-    return spawn_lines(a, batch_line, b);
+    return dl_proc_spawn_lines(a, batch_line, b);
 }
 
 static void *worker_main(void *arg) {
@@ -427,9 +363,11 @@ static void *worker_main(void *arg) {
             DlJob *j = &jobs[b.solo];
             if (b.done_n > 0 || rc == 0) {
                 j->state = 2; j->pct = 100;
-                if (g_ui_lang == LANG_ZH) snprintf(j->msg, sizeof j->msg, "已保存 %d 首到 Music/Downloads", b.done_n);
-                else snprintf(j->msg, sizeof j->msg, "%d track%s saved to Music/Downloads", b.done_n, b.done_n == 1 ? "" : "s");
-                if (b.done_n) dl_new_files = 1;
+                if (__atomic_load_n(&g_ui_lang, __ATOMIC_RELAXED) == LANG_ZH)
+                    snprintf(j->msg, sizeof j->msg, "已保存 %d 首到 Music/Downloads", b.done_n);
+                else
+                    snprintf(j->msg, sizeof j->msg, "%d track%s saved to Music/Downloads", b.done_n, b.done_n == 1 ? "" : "s");
+                if (b.done_n) __atomic_store_n(&dl_new_files, 1, __ATOMIC_RELEASE);
             }
             else job_fail(b.solo, b.last_err[0] ? b.last_err : TR("下载失败", "Download failed"));
         } else {
@@ -507,18 +445,20 @@ static void upd_line(const char *line, void *ctx) {
     if (line[0]) snprintf(upd_msg, sizeof upd_msg, "%s", line);
     pthread_mutex_unlock(&mu);
 }
+
 static void *update_thread(void *arg) {
     (void)arg;
     const char *a[40]; int n = 0;
     COMMON_ARGS(a, n)
     a[n++] = "-U"; a[n] = NULL;
-    int rc = spawn_lines(a, upd_line, NULL);
+    int rc = dl_proc_spawn_lines(a, upd_line, NULL);
     pthread_mutex_lock(&mu);
     if (rc != 0) { char t[200]; snprintf(t, sizeof t, "%.150s", upd_msg); snprintf(upd_msg, sizeof upd_msg, TR("更新失败 (退出码 %d): %s", "Update failed (exit %d): %s"), rc, t); }
     upd_state = 2; busy_update = 0;
     pthread_mutex_unlock(&mu);
     return NULL;
 }
+
 void dl_update_start(void) {
     pthread_mutex_lock(&mu);
     if (busy_update) { pthread_mutex_unlock(&mu); return; }
@@ -528,6 +468,7 @@ void dl_update_start(void) {
     if (pthread_create(&t, NULL, update_thread, NULL)) { pthread_mutex_lock(&mu); busy_update = 0; upd_state = 2; pthread_mutex_unlock(&mu); return; }
     pthread_detach(t);
 }
+
 void dl_update_status(char *buf, size_t n, int *state) {
     pthread_mutex_lock(&mu);
     snprintf(buf, n, "%s", upd_msg);

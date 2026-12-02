@@ -10,7 +10,7 @@ typedef enum {
 extern UiLang g_ui_lang;
 
 static inline const char *TR(const char *zh, const char *en) {
-    return (g_ui_lang == LANG_ZH) ? zh : en;
+    return (__atomic_load_n(&g_ui_lang, __ATOMIC_RELAXED) == LANG_ZH) ? zh : en;
 }
 
 #endif /* VIBE_I18N_H */

@@ -1,0 +1,152 @@
+/*
+ * Internal definitions shared across the modular SonataBrick audio engine
+ * (src/engine/{engine,audio_dsp,audio_ring,audio_decoder,audio_device}.c).
+ */
+#pragma once
+
+#include "engine.h"
+#include <SDL.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#define DEFAULT_OUT_RATE 44100
+#define RING_BYTES       (1 << 23)      /* 8 MB power-of-2 ring: 2M S16 or 1M F32/S32 frames */
+#define MAXMARK          16
+#define RING_HISTORY     16384          /* played frames kept behind rd_pos for visualizer */
+#define EQ_BANDS         10
+
+typedef struct {
+    int64_t frame;
+    int     song;
+    double  dur, offset;
+    int     src_rate, src_bits, src_ch, src_kbps;
+    char    src_codec[24];
+    float   rg_track_gain;
+    float   rg_album_gain;
+} Mark;
+
+typedef struct {
+    double eq_mix;
+    double eq_pre_cur;
+    float  prev_gain;
+    float  sm_l;
+    float  sm_r;
+    float  dyn_floor_db;
+    float  dyn_peak_db;
+    double eq_z[2][EQ_BANDS][2];
+} AudioDspState;
+
+typedef struct {
+    /* Ring buffer & active audio format (protected by mu) */
+    uint8_t          *ring_buf;
+    int64_t           rd_pos;
+    int64_t           wr_pos;
+    int               out_rate;
+    SDL_AudioFormat   out_format;
+    int               out_bytes_per_frame;
+    int               ring_cap_frames;
+    int               ring_wake_low;
+
+    /* Synchronization */
+    pthread_mutex_t   mu;
+    pthread_mutex_t   dev_mu;
+    pthread_mutex_t   env_mu;       /* serializes AUDIODEV environment changes */
+    pthread_cond_t    cv_space;     /* CLOCK_MONOTONIC timed waits */
+    pthread_cond_t    cv_cmd;
+    pthread_cond_t    cv_dec_idle;
+
+    /* Lifecycle & transport state (protected by mu) */
+    int               generation;
+    int               quit;
+    int               audio_reopening;
+    int               dec_busy;
+    int               req_pending;
+    int               req_pos;
+    double            req_seek;
+    int               dec_finished;
+    int               ended;
+    int               paused;
+    int               shuffle_on;
+    int               repeat_mode;
+
+    /* Track boundary Mark FIFO (protected by mu) */
+    Mark              marks[MAXMARK];
+    int               nmarks;
+    Mark              cur;
+    int               cur_valid;
+
+    /* Playback queue (protected by mu) */
+    int              *order;
+    int              *base;
+    int               norder;
+    int               nbase;
+    int               queue_cap;
+    int               dec_pos;
+
+    /* SDL audio device & decoder thread */
+    SDL_AudioDeviceID dev;
+    pthread_t         dec_thr;
+    int               dec_thr_started;
+    EngineAudioConfig audio_cfg;
+    char              audio_info[256];
+
+    /* Sleep boundary stop (mode/album under mu; sleep_stop_fired atomic) */
+    int               sleep_stop_mode;
+    char              sleep_stop_album[128];
+    int               sleep_stop_fired;
+
+    /* Diagnostics & visualizer sync (protected by mu) */
+    int               dbg_underruns;
+    int               dbg_late;
+    int               dbg_late_max;
+    int               dbg_lockwait;
+    int               dbg_lock_max;
+    int               dbg_fill_min;
+    int               dbg_grace;
+    int64_t           dbg_last_us;
+    int64_t           cb_time_us;
+    int64_t           cb_rd;
+    int               period_frames;
+    int               vis_sync_ms;
+} EngineState;
+
+extern EngineState g_eng;
+
+/* ---- engine.c internal helpers ---- */
+int64_t engine_now_us(void);
+void    engine_wait_space_locked(int ms);
+void    engine_audio_cb(void *ud, Uint8 *stream, int len);
+void    engine_play_locked(int pos, double seek, int keep_pause);
+void    engine_apply_pause(void);
+int     engine_find_pos_locked(int song);
+int     engine_next_pos_locked(int pos);
+
+/* ---- audio_dsp.c ---- */
+struct AVFormatContext;
+struct AVStream;
+
+void  dsp_init(void);
+void  dsp_reset_state(void);
+void  dsp_reset_vu_dyn(void);
+void  dsp_clear_vu(void);
+void  dsp_eq_rebuild_for_rate(int rate);
+float dsp_get_master_gain(void);
+int   dsp_is_vu_enabled(void);
+void  dsp_process_block(uint8_t *stream, int frames, SDL_AudioFormat fmt,
+                        float target_gain, int vu_enabled);
+void  dsp_parse_replaygain_tags(struct AVFormatContext *fc, struct AVStream *st,
+                                float *out_track, float *out_album);
+
+/* ---- audio_ring.c ---- */
+int   ring_write(int gen, const uint8_t *s, int frames, int bpf);
+int   ring_read_locked(uint8_t *dst, int want_frames, int bpf, int cap);
+int   ring_push_mark(int gen, const Mark *m_in);
+int   ring_try_seek_locked(double target_sec);
+
+/* ---- audio_decoder.c ---- */
+void *decoder_main(void *arg);
+
+/* ---- audio_device.c ---- */
+int   device_select_target_rate(int src_rate, const EngineAudioConfig *cfg);
+int   device_open_sdl_locked(const EngineAudioConfig *cfg, int target_rate, int start_paused);

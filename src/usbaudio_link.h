@@ -69,6 +69,7 @@ typedef struct {
 } UsbLinkState;
 
 void        usbaudio_link_init(void);
+void        usbaudio_link_shutdown(void);
 void        usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
                                UsbHotplugEvent *out_event);
 

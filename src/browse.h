@@ -32,6 +32,6 @@ typedef struct {
 int browse_list_dir(const char *music_root, const char *rel_dir, FolderEntry **out_entries);
 /* Collects all song indices recursively inside rel_dir into malloc'd array. Returns count. */
 int browse_collect_dir_songs(const char *music_root, const char *rel_dir, int **out_songs);
-/* First-letter / bucket helper for quick jump (returns 'A'..'Z', '#', or 'C' for CJK/non-ASCII). */
+/* First-letter / bucket helper for quick jump (returns 'A'..'Z', '#', or '*' for CJK/non-ASCII). */
 char browse_letter_bucket(const char *s);
 int  browse_find_song_by_path(const char *path); /* O(log N) lookup by exact path, -1 if not found */

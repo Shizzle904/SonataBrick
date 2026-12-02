@@ -4280,6 +4280,7 @@ static void enter_bg(void) {
     if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
     platform_leave_foreground();
     gfx_shutdown();
+    artwork_cache_clear();
     unlink(UI_PATH);                       /* tells launch.sh to hand the screen back to the OS */
 }
 static void leave_bg(void) {
@@ -4529,7 +4530,7 @@ static void *tags_save_worker(void *arg) {
     int rc = tags_write(g_songs[tag_song].path, &tg, err, sizeof(err));
     snprintf(g_tag_save_err, sizeof(g_tag_save_err), "%s", err);
     g_tag_save_rc = rc;
-    g_tag_saving = 2;
+    __atomic_store_n(&g_tag_saving, 2, __ATOMIC_RELEASE);
     return NULL;
 }
 static void tags_save_finish(void) {
@@ -5772,6 +5773,7 @@ static void cleanup(void) {
     bg_thr_quit = 1;
     if (ctl_thr_ok) { pthread_join(ctl_thr, NULL); ctl_thr_ok = 0; }
     if (hk_thr_ok)  { pthread_join(hk_thr, NULL);  hk_thr_ok = 0; }
+    usbaudio_link_shutdown();
     dl_shutdown();
     resume_save();
     if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
@@ -5803,6 +5805,7 @@ static void cleanup(void) {
     }
     free(pls); pls = NULL; npl = 0; plcap = 0;
     browse_free();
+    artwork_cache_clear();
     free(g_songs); g_songs = NULL; g_nsongs = 0;
     TTF_Quit(); SDL_Quit();
     unlink(PID_PATH); unlink(CTL_PATH); unlink(UI_PATH);
@@ -6010,7 +6013,7 @@ int main(int argc, char **argv) {
         }
 
         /* U5: Poll async tag save completion */
-        if (g_tag_saving == 2) {
+        if (__atomic_load_n(&g_tag_saving, __ATOMIC_ACQUIRE) == 2) {
             tags_save_finish();
         }
 
@@ -6024,7 +6027,7 @@ int main(int argc, char **argv) {
         if (sn.valid) rs_valid = 0;                    /* something else is playing now: the old resume point no longer applies */
         resume_tick();
         if (bg) { if (sn.ended) break; continue; }   /* playlist finished while hidden: free the CPU */
-        if (g_track_changed) { g_track_changed = 0; dirty = 1; if (sn.valid) alog("track: %s", g_songs[sn.song].path); }
+        if (__atomic_exchange_n(&g_track_changed, 0, __ATOMIC_ACQ_REL)) { dirty = 1; if (sn.valid) alog("track: %s", g_songs[sn.song].path); }
         {
             static int last_scr_clean = -1;
             if (scr != last_scr_clean) {
@@ -6087,7 +6090,7 @@ int main(int argc, char **argv) {
               last_lrc_idx = -2;
           } }
         if (g_marquee_next_ms && !platform_is_screen_off() && !platform_is_dim_mode() && (int32_t)(now - g_marquee_next_ms) >= 0) dirty = 1;
-        if (dl_new_files) { dl_new_files = 0; usb_dirty = 1; }
+        if (__atomic_exchange_n(&dl_new_files, 0, __ATOMIC_ACQ_REL)) { usb_dirty = 1; }
         if (toast_msg[0] && now - toast_t > 2600) { toast_msg[0] = 0; dirty = 1; }
         if (g_jump_char[0] && now - g_jump_t > 1100) { g_jump_char[0] = '\0'; dirty = 1; }
         if (on_dl() && now - last_draw >= 250 && (dl_busy() || dl_flash[0])) dirty = 1;
