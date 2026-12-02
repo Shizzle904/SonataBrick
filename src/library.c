@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "library.h"
+#include "i18n.h"
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
@@ -8,6 +9,7 @@
 #include <libavutil/mem.h>
 #include <libavutil/avutil.h>
 #include <math.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -192,14 +194,178 @@ int lib_scan(const char *root, const char *cache_file, ScanCB cb) {
     scan_dir(r);
     qsort(recs, nrecs, sizeof(Rec), cmp_nat);
     if (s_dirty || nrecs != ncache) cache_save(cache_file);
-    g_songs = malloc((nrecs ? nrecs : 1) * sizeof(Song));
-    for (int i = 0; i < nrecs; i++) g_songs[i] = recs[i].s;
-    g_nsongs = nrecs;
+    Song *ns = malloc((nrecs ? (size_t)nrecs : 1) * sizeof(Song));
+    if (ns) {
+        for (int i = 0; i < nrecs; i++) ns[i] = recs[i].s;
+        free(g_songs);
+        g_songs = ns;
+        g_nsongs = nrecs;
+    }
     free(recs); recs = NULL; free(cache); cache = NULL;
     return g_nsongs;
 }
 
-/* ---------- embedded art ---------- */
+/* ---------- embedded art + P4 directory cover & decoded external image cache ---------- */
+#define DIR_COVER_CAP 256
+#define EXT_IMG_CAP   8
+
+typedef struct {
+    char     dir[512];
+    char     cover[780];
+    uint8_t  used;
+    uint8_t  has_cover;
+    uint32_t last_use;
+} DirCoverSlot;
+
+typedef struct {
+    char     path[780];
+    int      size;
+    uint8_t *px;
+    uint32_t last_use;
+} ExtImgSlot;
+
+static pthread_mutex_t g_art_mu = PTHREAD_MUTEX_INITIALIZER;
+static DirCoverSlot    g_dir_covers[DIR_COVER_CAP];
+static uint32_t        g_dir_cover_clk = 0;
+static ExtImgSlot      g_ext_imgs[EXT_IMG_CAP];
+static uint32_t        g_ext_img_clk = 0;
+
+static int is_ogg_or_opus(const char *path) {
+    const char *d = strrchr(path, '.');
+    if (!d) return 0;
+    d++;
+    return (!strcasecmp(d, "ogg") || !strcasecmp(d, "opus") || !strcasecmp(d, "oga"));
+}
+
+static int find_dir_cover_cached(const char *dir, char *out_cover, size_t out_n) {
+    pthread_mutex_lock(&g_art_mu);
+    for (int i = 0; i < DIR_COVER_CAP; i++) {
+        if (g_dir_covers[i].used && !strcmp(g_dir_covers[i].dir, dir)) {
+            g_dir_covers[i].last_use = ++g_dir_cover_clk;
+            int has = g_dir_covers[i].has_cover;
+            if (has) snprintf(out_cover, out_n, "%s", g_dir_covers[i].cover);
+            pthread_mutex_unlock(&g_art_mu);
+            return has;
+        }
+    }
+    pthread_mutex_unlock(&g_art_mu);
+
+    char best_name[256] = "";
+    int best_score = 9999;
+    DIR *dp = opendir(dir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            const char *nm = de->d_name;
+            if (nm[0] == '.') continue;
+            const char *dot = strrchr(nm, '.');
+            if (!dot || dot == nm) continue;
+            const char *ext = dot + 1;
+            int ext_rank = -1;
+            if (!strcasecmp(ext, "jpg") || !strcasecmp(ext, "jpeg")) ext_rank = 0;
+            else if (!strcasecmp(ext, "png"))  ext_rank = 1;
+            else if (!strcasecmp(ext, "webp")) ext_rank = 2;
+            else if (!strcasecmp(ext, "bmp"))  ext_rank = 3;
+            if (ext_rank < 0) continue;
+
+            char stem[192];
+            size_t slen = (size_t)(dot - nm);
+            if (slen >= sizeof(stem)) slen = sizeof(stem) - 1;
+            memcpy(stem, nm, slen);
+            stem[slen] = '\0';
+
+            int name_rank = 6;
+            if (!strcasecmp(stem, "cover")) name_rank = 0;
+            else if (!strcasecmp(stem, "folder")) name_rank = 1;
+            else if (!strcasecmp(stem, "front")) name_rank = 2;
+            else if (!strcasecmp(stem, "album") || !strcasecmp(stem, "albumart") ||
+                     !strcasecmp(stem, "albumartsmall") || !strcasecmp(stem, "artwork")) name_rank = 3;
+            else if (!strcasecmp(stem, "thumb") || !strcasecmp(stem, "thumbnail") ||
+                     !strcasecmp(stem, "disc") || !strcasecmp(stem, "cd") ||
+                     !strcasecmp(stem, "jacket")) name_rank = 4;
+            else if (!strncasecmp(stem, "cover", 5) || !strncasecmp(stem, "front", 5) ||
+                     !strncasecmp(stem, "folder", 6) || !strncasecmp(stem, "album", 5)) name_rank = 5;
+
+            int score = name_rank * 10 + ext_rank;
+            if (score < best_score) {
+                best_score = score;
+                snprintf(best_name, sizeof(best_name), "%s", nm);
+            }
+        }
+        closedir(dp);
+    }
+
+    char found[780] = "";
+    int has = 0;
+    if (best_name[0]) {
+        snprintf(found, sizeof(found), "%s/%s", dir, best_name);
+        has = 1;
+    }
+
+    pthread_mutex_lock(&g_art_mu);
+    int evict = 0;
+    uint32_t oldest = 0xFFFFFFFFu;
+    for (int i = 0; i < DIR_COVER_CAP; i++) {
+        if (!g_dir_covers[i].used) { evict = i; break; }
+        if (!strcmp(g_dir_covers[i].dir, dir)) { evict = i; break; }
+        if (g_dir_covers[i].last_use < oldest) { oldest = g_dir_covers[i].last_use; evict = i; }
+    }
+    g_dir_covers[evict].used = 1;
+    g_dir_covers[evict].has_cover = (uint8_t)has;
+    g_dir_covers[evict].last_use = ++g_dir_cover_clk;
+    snprintf(g_dir_covers[evict].dir, sizeof(g_dir_covers[evict].dir), "%s", dir);
+    snprintf(g_dir_covers[evict].cover, sizeof(g_dir_covers[evict].cover), "%s", found);
+    pthread_mutex_unlock(&g_art_mu);
+
+    if (has) snprintf(out_cover, out_n, "%s", found);
+    return has;
+}
+
+static int img_load_file_cached(const char *cover_path, int size, Img *out) {
+    size_t bytes = (size_t)size * (size_t)size * 4;
+    if (size > 0 && size <= 512) {
+        pthread_mutex_lock(&g_art_mu);
+        for (int i = 0; i < EXT_IMG_CAP; i++) {
+            if (g_ext_imgs[i].px && g_ext_imgs[i].size == size && !strcmp(g_ext_imgs[i].path, cover_path)) {
+                uint8_t *cp = malloc(bytes);
+                if (cp) {
+                    memcpy(cp, g_ext_imgs[i].px, bytes);
+                    g_ext_imgs[i].last_use = ++g_ext_img_clk;
+                    pthread_mutex_unlock(&g_art_mu);
+                    out->px = cp;
+                    out->size = size;
+                    return 0;
+                }
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_art_mu);
+    }
+
+    int rc = img_load_file(cover_path, size, out);
+    if (rc == 0 && size > 0 && size <= 512 && out->px) {
+        uint8_t *cp = malloc(bytes);
+        if (cp) {
+            memcpy(cp, out->px, bytes);
+            pthread_mutex_lock(&g_art_mu);
+            int evict = 0;
+            uint32_t oldest = 0xFFFFFFFFu;
+            for (int i = 0; i < EXT_IMG_CAP; i++) {
+                if (!g_ext_imgs[i].px) { evict = i; break; }
+                if (g_ext_imgs[i].size == size && !strcmp(g_ext_imgs[i].path, cover_path)) { evict = i; break; }
+                if (g_ext_imgs[i].last_use < oldest) { oldest = g_ext_imgs[i].last_use; evict = i; }
+            }
+            free(g_ext_imgs[evict].px);
+            g_ext_imgs[evict].px = cp;
+            g_ext_imgs[evict].size = size;
+            g_ext_imgs[evict].last_use = ++g_ext_img_clk;
+            snprintf(g_ext_imgs[evict].path, sizeof(g_ext_imgs[evict].path), "%s", cover_path);
+            pthread_mutex_unlock(&g_art_mu);
+        }
+    }
+    return rc;
+}
+
 static AVStream *find_pic(AVFormatContext *fc) {
     for (unsigned i = 0; i < fc->nb_streams; i++) {
         AVStream *st = fc->streams[i];
@@ -218,8 +384,12 @@ int art_extract(const char *path, int size, Img *out) {
 
     if (avformat_open_input(&fc, path, NULL, NULL) < 0) return -1;
     AVStream *st = find_pic(fc);
-    if (!st) { avformat_find_stream_info(fc, NULL); st = find_pic(fc); }
+    if (!st && (fc->nb_streams == 0 || is_ogg_or_opus(path))) {
+        avformat_find_stream_info(fc, NULL);
+        st = find_pic(fc);
+    }
     if (!st) goto done;
+    if (st->codecpar->width > 4096 || st->codecpar->height > 4096) goto done;
     const AVCodec *c = avcodec_find_decoder(st->codecpar->codec_id);
     if (!c) goto done;
     cc = avcodec_alloc_context3(c);
@@ -227,17 +397,19 @@ int art_extract(const char *path, int size, Img *out) {
     avcodec_parameters_to_context(cc, st->codecpar);
     if (avcodec_open2(cc, c, NULL) < 0) goto done;
     fr = av_frame_alloc();
+    if (!fr) goto done;
     if (avcodec_send_packet(cc, &st->attached_pic) >= 0) {
         got = avcodec_receive_frame(cc, fr) >= 0;
         if (!got) { avcodec_send_packet(cc, NULL); got = avcodec_receive_frame(cc, fr) >= 0; }
     }
-    if (!got || fr->width <= 0 || fr->height <= 0) goto done;
+    if (!got || fr->width <= 0 || fr->height <= 0 || fr->width > 4096 || fr->height > 4096 || size <= 0 || size > 2048) goto done;
 
     int w = fr->width, h = fr->height, m = w < h ? w : h;
     double k = (double)size / m;
     int tw = (int)(w * k + 0.5), th = (int)(h * k + 0.5);
     if (tw < size) tw = size;
     if (th < size) th = size;
+    if (tw <= 0 || th <= 0 || (int64_t)tw * (int64_t)th > 16777216LL) goto done;
     sws = sws_getContext(w, h, (enum AVPixelFormat)fr->format, tw, th, AV_PIX_FMT_RGBA,
                          SWS_AREA, NULL, NULL, NULL);
     if (!sws) goto done;
@@ -261,7 +433,7 @@ done:
     if (cc) avcodec_free_context(&cc);
     if (fc) avformat_close_input(&fc);
     if (ret != 0) {
-        /* Fallback: look for external cover image in the song's folder */
+        /* Fallback: directory-cached external cover image + decoded RGBA cache */
         const char *sl = strrchr(path, '/');
         if (sl && sl > path) {
             char dir[512];
@@ -269,54 +441,9 @@ done:
             if (dlen < sizeof(dir)) {
                 memcpy(dir, path, dlen);
                 dir[dlen] = '\0';
-                DIR *dp = opendir(dir);
-                if (dp) {
-                    char best_name[256] = "";
-                    int best_score = 9999;
-                    struct dirent *de;
-                    while ((de = readdir(dp)) != NULL) {
-                        const char *nm = de->d_name;
-                        if (nm[0] == '.') continue;
-                        const char *dot = strrchr(nm, '.');
-                        if (!dot || dot == nm) continue;
-                        const char *ext = dot + 1;
-                        int ext_rank = -1;
-                        if (!strcasecmp(ext, "jpg") || !strcasecmp(ext, "jpeg")) ext_rank = 0;
-                        else if (!strcasecmp(ext, "png"))  ext_rank = 1;
-                        else if (!strcasecmp(ext, "webp")) ext_rank = 2;
-                        else if (!strcasecmp(ext, "bmp"))  ext_rank = 3;
-                        if (ext_rank < 0) continue;
-
-                        char stem[192];
-                        size_t slen = (size_t)(dot - nm);
-                        if (slen >= sizeof(stem)) slen = sizeof(stem) - 1;
-                        memcpy(stem, nm, slen);
-                        stem[slen] = '\0';
-
-                        int name_rank = 6;
-                        if (!strcasecmp(stem, "cover")) name_rank = 0;
-                        else if (!strcasecmp(stem, "folder")) name_rank = 1;
-                        else if (!strcasecmp(stem, "front")) name_rank = 2;
-                        else if (!strcasecmp(stem, "album") || !strcasecmp(stem, "albumart") ||
-                                 !strcasecmp(stem, "albumartsmall") || !strcasecmp(stem, "artwork")) name_rank = 3;
-                        else if (!strcasecmp(stem, "thumb") || !strcasecmp(stem, "thumbnail") ||
-                                 !strcasecmp(stem, "disc") || !strcasecmp(stem, "cd") ||
-                                 !strcasecmp(stem, "jacket")) name_rank = 4;
-                        else if (!strncasecmp(stem, "cover", 5) || !strncasecmp(stem, "front", 5) ||
-                                 !strncasecmp(stem, "folder", 6) || !strncasecmp(stem, "album", 5)) name_rank = 5;
-
-                        int score = name_rank * 10 + ext_rank;
-                        if (score < best_score) {
-                            best_score = score;
-                            snprintf(best_name, sizeof(best_name), "%s", nm);
-                        }
-                    }
-                    closedir(dp);
-                    if (best_name[0]) {
-                        char cover_path[780];
-                        snprintf(cover_path, sizeof(cover_path), "%s/%s", dir, best_name);
-                        ret = img_load_file(cover_path, size, out);
-                    }
+                char cover_path[780];
+                if (find_dir_cover_cached(dir, cover_path, sizeof(cover_path))) {
+                    ret = img_load_file_cached(cover_path, size, out);
                 }
             }
         }
@@ -368,17 +495,17 @@ int tags_write(const char *path, const Tags *t, char *err, size_t en) {
     double in_dur = 0;
     char tmp[600], bak[600];
     const char *fmt = mux_for(path);
-    if (!fmt) { snprintf(err, en, "This file type can't be tagged"); return -1; }
+    if (!fmt) { snprintf(err, en, "%s", TR("不支持编辑此格式标签", "This file type can't be tagged")); return -1; }
     const char *ext = strrchr(path, '.'), *sl = strrchr(path, '/');
     int dirlen = sl ? (int)(sl - path + 1) : 0;
     snprintf(tmp, sizeof tmp, "%.*s.vibe_edit%s", dirlen, path, ext);       /* hidden, so the library scan ignores it */
     snprintf(bak, sizeof bak, "%.*s.vibe_bak%s", dirlen, path, ext);
 
-    if (avformat_open_input(&ic, path, NULL, NULL) < 0 || avformat_find_stream_info(ic, NULL) < 0) { snprintf(err, en, "Can't read the file"); goto end; }
+    if (avformat_open_input(&ic, path, NULL, NULL) < 0 || avformat_find_stream_info(ic, NULL) < 0) { snprintf(err, en, "%s", TR("无法读取文件", "Can't read the file")); goto end; }
     in_dur = ic->duration > 0 ? ic->duration / (double)AV_TIME_BASE : 0;
-    if (avformat_alloc_output_context2(&oc, NULL, fmt, tmp) < 0 || !oc) { snprintf(err, en, "This build can't write %s files", fmt); goto end; }
+    if (avformat_alloc_output_context2(&oc, NULL, fmt, tmp) < 0 || !oc) { snprintf(err, en, TR("当前版本不支持写入 %s 文件", "This build can't write %s files"), fmt); goto end; }
     map = av_malloc_array(ic->nb_streams ? ic->nb_streams : 1, sizeof(int));
-    if (!map) { snprintf(err, en, "Out of memory"); goto end; }
+    if (!map) { snprintf(err, en, "%s", TR("内存不足", "Out of memory")); goto end; }
 
     const AVStream *in_audio = NULL;
     for (unsigned i = 0; i < ic->nb_streams; i++) {
@@ -388,16 +515,16 @@ int tags_write(const char *path, const Tags *t, char *err, size_t en) {
         if (is->codecpar->codec_type != AVMEDIA_TYPE_AUDIO && !pic) continue;
         if (!pic && first_audio >= 0) continue;                              /* one audio stream is all a music file has */
         AVStream *os = avformat_new_stream(oc, NULL);
-        if (!os || avcodec_parameters_copy(os->codecpar, is->codecpar) < 0) { snprintf(err, en, "Stream setup failed"); goto end; }
+        if (!os || avcodec_parameters_copy(os->codecpar, is->codecpar) < 0) { snprintf(err, en, "%s", TR("音频流初始化失败", "Stream setup failed")); goto end; }
         os->codecpar->codec_tag = 0;
         os->time_base = is->time_base;
         if (pic) {
             os->disposition = AV_DISPOSITION_ATTACHED_PIC;
-            if (av_packet_ref(&os->attached_pic, &is->attached_pic) < 0) { snprintf(err, en, "Cover copy failed"); goto end; }
+            if (av_packet_ref(&os->attached_pic, &is->attached_pic) < 0) { snprintf(err, en, "%s", TR("封面复制失败", "Cover copy failed")); goto end; }
         } else { first_audio = n_out; in_audio = is; }
         map[i] = (int)n_out++;
     }
-    if (first_audio < 0) { snprintf(err, en, "No audio stream found"); goto end; }
+    if (first_audio < 0) { snprintf(err, en, "%s", TR("未找到音频流", "No audio stream found")); goto end; }
 
     /* tags: everything already there, with our fields replaced (an empty field removes the tag) */
     av_dict_copy(&oc->metadata, ic->metadata, 0);
@@ -421,35 +548,35 @@ int tags_write(const char *path, const Tags *t, char *err, size_t en) {
     }
     if (!strcmp(fmt, "mp3")) av_dict_set(&opts, "id3v2_version", "3", 0);
 
-    if (!(oc->oformat->flags & AVFMT_NOFILE) && avio_open(&oc->pb, tmp, AVIO_FLAG_WRITE) < 0) { snprintf(err, en, "Can't write next to the song (SD card full?)"); goto end; }
-    if (avformat_write_header(oc, &opts) < 0) { snprintf(err, en, "Couldn't start writing the tags"); goto end; }
+    if (!(oc->oformat->flags & AVFMT_NOFILE) && avio_open(&oc->pb, tmp, AVIO_FLAG_WRITE) < 0) { snprintf(err, en, "%s", TR("无法写入临时文件（SD 卡已满？）", "Can't write next to the song (SD card full?)")); goto end; }
+    if (avformat_write_header(oc, &opts) < 0) { snprintf(err, en, "%s", TR("无法写入文件头", "Couldn't start writing the tags")); goto end; }
     wrote_header = 1;
 
     pkt = av_packet_alloc();
-    if (!pkt) { snprintf(err, en, "Out of memory"); goto end; }
+    if (!pkt) { snprintf(err, en, "%s", TR("内存不足", "Out of memory")); goto end; }
     while (av_read_frame(ic, pkt) >= 0) {
         int oi = pkt->stream_index >= 0 && pkt->stream_index < (int)ic->nb_streams ? map[pkt->stream_index] : -1;
         if (oi < 0) { av_packet_unref(pkt); continue; }
         AVStream *is = ic->streams[pkt->stream_index], *os = oc->streams[oi];
         av_packet_rescale_ts(pkt, is->time_base, os->time_base);
         pkt->stream_index = oi; pkt->pos = -1;
-        if (av_interleaved_write_frame(oc, pkt) < 0) { av_packet_unref(pkt); snprintf(err, en, "Write failed (SD card full?)"); goto end; }
+        if (av_interleaved_write_frame(oc, pkt) < 0) { av_packet_unref(pkt); snprintf(err, en, "%s", TR("写入失败（SD 卡已满？）", "Write failed (SD card full?)")); goto end; }
     }
-    if (av_write_trailer(oc) < 0) { snprintf(err, en, "Couldn't finish the file"); goto end; }
+    if (av_write_trailer(oc) < 0) { snprintf(err, en, "%s", TR("写入文件尾失败", "Couldn't finish the file")); goto end; }
     wrote_header = 0;
     if (!(oc->oformat->flags & AVFMT_NOFILE)) avio_closep(&oc->pb);
     avformat_close_input(&ic);                                                 /* release the original before swapping */
 
     /* check the new file before it replaces anything */
-    if (avformat_open_input(&vc, tmp, NULL, NULL) < 0 || avformat_find_stream_info(vc, NULL) < 0) { snprintf(err, en, "The new file didn't verify; original kept"); goto end; }
+    if (avformat_open_input(&vc, tmp, NULL, NULL) < 0 || avformat_find_stream_info(vc, NULL) < 0) { snprintf(err, en, "%s", TR("新文件校验失败，已保留原文件", "The new file didn't verify; original kept")); goto end; }
     int has_audio = 0;
     for (unsigned i = 0; i < vc->nb_streams; i++) if (vc->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) has_audio = 1;
     double out_dur = vc->duration > 0 ? vc->duration / (double)AV_TIME_BASE : 0;
     avformat_close_input(&vc);
-    if (!has_audio || (in_dur > 0 && out_dur > 0 && fabs(in_dur - out_dur) > 1.5)) { snprintf(err, en, "The new file didn't verify; original kept"); goto end; }
+    if (!has_audio || (in_dur > 0 && out_dur > 0 && fabs(in_dur - out_dur) > 1.5)) { snprintf(err, en, "%s", TR("新文件校验失败，已保留原文件", "The new file didn't verify; original kept")); goto end; }
 
-    if (rename(path, bak) != 0) { snprintf(err, en, "Couldn't replace the original"); goto end; }
-    if (rename(tmp, path) != 0) { rename(bak, path); snprintf(err, en, "Couldn't replace the original"); goto end; }
+    if (rename(path, bak) != 0) { snprintf(err, en, "%s", TR("无法替换原文件", "Couldn't replace the original")); goto end; }
+    if (rename(tmp, path) != 0) { rename(bak, path); snprintf(err, en, "%s", TR("无法替换原文件", "Couldn't replace the original")); goto end; }
     unlink(bak);
     rc = 0;
 end:
@@ -464,14 +591,61 @@ end:
     return rc;
 }
 
+int lib_cache_update_song(const char *cache_file, int song_idx) {
+    if (!cache_file || song_idx < 0 || song_idx >= g_nsongs) return -1;
+    const Song *sg = &g_songs[song_idx];
+    struct stat st;
+    if (stat(sg->path, &st) != 0) return -1;
+
+    char tmp[600];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", cache_file);
+    FILE *in = fopen(cache_file, "r");
+    FILE *out = fopen(tmp, "w");
+    if (!out) {
+        if (in) fclose(in);
+        return -1;
+    }
+
+    int replaced = 0;
+    if (in) {
+        char line[2048];
+        while (fgets(line, sizeof(line), in)) {
+            char *tab = strchr(line, '\t');
+            if (tab && (size_t)(tab - line) == strlen(sg->path) &&
+                strncmp(line, sg->path, (size_t)(tab - line)) == 0) {
+                fprintf(out, "%s\t%lld\t%lld\t%s\t%s\t%s\t%s\n",
+                        sg->path, (long long)st.st_mtime, (long long)st.st_size,
+                        sg->title, sg->artist, sg->album, sg->albumartist);
+                replaced = 1;
+            } else {
+                fputs(line, out);
+            }
+        }
+        fclose(in);
+    }
+    if (!replaced) {
+        fprintf(out, "%s\t%lld\t%lld\t%s\t%s\t%s\t%s\n",
+                sg->path, (long long)st.st_mtime, (long long)st.st_size,
+                sg->title, sg->artist, sg->album, sg->albumartist);
+    }
+    int err = fflush(out);
+    fclose(out);
+    if (err != 0 || rename(tmp, cache_file) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 /* ============================ image files (search-result covers) ============================ */
 static int frame_to_square(AVFrame *fr, int size, Img *out) {
     int w = fr->width, h = fr->height, m = w < h ? w : h;
-    if (w <= 0 || h <= 0) return -1;
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || size <= 0 || size > 2048) return -1;
     double k = (double)size / m;
     int tw = (int)(w * k + 0.5), th = (int)(h * k + 0.5);
     if (tw < size) tw = size;
     if (th < size) th = size;
+    if (tw <= 0 || th <= 0 || (int64_t)tw * (int64_t)th > 16777216LL) return -1;
     struct SwsContext *sws = sws_getContext(w, h, (enum AVPixelFormat)fr->format, tw, th, AV_PIX_FMT_RGBA, SWS_AREA, NULL, NULL, NULL);
     if (!sws) return -1;
     uint8_t *tmp = malloc((size_t)tw * th * 4), *px = malloc((size_t)size * size * 4);
@@ -497,6 +671,7 @@ int img_load_file(const char *path, int size, Img *out) {
     if (avformat_find_stream_info(fc, NULL) < 0) goto done;
     si = av_find_best_stream(fc, AVMEDIA_TYPE_VIDEO, -1, -1, &c, 0);
     if (si < 0 || !c) goto done;
+    if (fc->streams[si]->codecpar->width > 4096 || fc->streams[si]->codecpar->height > 4096) goto done;
     cc = avcodec_alloc_context3(c);
     if (!cc) goto done;
     avcodec_parameters_to_context(cc, fc->streams[si]->codecpar);

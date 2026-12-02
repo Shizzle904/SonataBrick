@@ -61,7 +61,7 @@ def upload_file_atomic(client, local_path, remote_path):
 def upload_dir(client, local_dir, remote_dir):
     rc, remote_listing, _ = run_ssh(
         client,
-        f"mkdir -p '{remote_dir}' && find '{remote_dir}' -maxdepth 3 -type f -exec sha256sum {{}} + 2>/dev/null || true",
+        f"mkdir -p '{remote_dir}' && find '{remote_dir}' -maxdepth 3 -type f -not -path '*/cache/*' -exec sha256sum {{}} + 2>/dev/null || true",
         timeout=20,
     )
     remote_hashes = {}

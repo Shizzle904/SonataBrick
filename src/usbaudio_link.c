@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -127,7 +128,7 @@ static char *read_whole_file(const char *path) {
 }
 
 static int write_file_atomic(const char *path, const char *data) {
-    char tmp[320];
+    char tmp[384];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     FILE *fp = fopen(tmp, "wb");
     if (!fp) return -1;
@@ -360,16 +361,39 @@ static int find_preset_index_by_id(const char *id) {
     return 0;
 }
 
+static const char *localized_preset_name(int idx) {
+    if (idx < 0 || idx >= g_preset_count) return TR("平直原声 (Flat)", "Flat");
+    const LinkPreset *p = &g_presets[idx];
+    if (!p->is_custom) {
+        if (strcmp(p->id, "flat") == 0)   return TR("平直原声 (Flat)", "Flat");
+        if (strcmp(p->id, "harman") == 0) return TR("哈曼目标 (Harman IEM)", "Harman IEM");
+        if (strcmp(p->id, "bass") == 0)   return TR("低频增强 (Bass Boost)", "Bass Boost");
+        if (strcmp(p->id, "vocal") == 0)  return TR("人声清晰 (Vocal / ASMR)", "Vocal / ASMR");
+        if (strcmp(p->id, "retro") == 0)  return TR("复古暖声 (Retro Warm)", "Retro Warm");
+        if (strcmp(p->id, "bright") == 0) return TR("通透解析 (Bright Detail)", "Bright Detail");
+        if (strcmp(p->id, "night") == 0)  return TR("深夜轻听 (Late Night)", "Late Night");
+    } else if (strncmp(p->id, "custom", 6) == 0) {
+        int slot = atoi(p->id + 6);
+        if (slot >= 1 && slot <= USBLINK_CUSTOM_N) {
+            char def_zh[32], def_en[32];
+            snprintf(def_zh, sizeof(def_zh), "自定义 %d", slot);
+            snprintf(def_en, sizeof(def_en), "Custom %d", slot);
+            if (!p->name[0] || strcmp(p->name, def_zh) == 0 || strcmp(p->name, def_en) == 0) {
+                static char s_custom[USBLINK_CUSTOM_N][32];
+                snprintf(s_custom[slot - 1], sizeof(s_custom[0]), TR("自定义 %d", "Custom %d"), slot);
+                return s_custom[slot - 1];
+            }
+        }
+    }
+    return p->name[0] ? p->name : TR("平直原声 (Flat)", "Flat");
+}
+
 static void sync_preset_label_to_state(void) {
     g_state.eq_enabled = g_settings.eq_enabled ? 1 : 0;
     snprintf(g_state.active_preset_id, sizeof(g_state.active_preset_id), "%s", g_settings.active_preset_id);
     int idx = find_preset_index_by_id(g_settings.active_preset_id);
     g_state.active_preset_idx = idx;
-    if (idx >= 0 && idx < g_preset_count) {
-        snprintf(g_state.active_preset_name, sizeof(g_state.active_preset_name), "%s", g_presets[idx].name);
-    } else {
-        snprintf(g_state.active_preset_name, sizeof(g_state.active_preset_name), "平直原声 (Flat)");
-    }
+    snprintf(g_state.active_preset_name, sizeof(g_state.active_preset_name), "%s", localized_preset_name(idx));
 }
 
 static void load_app_presets_if_changed(int force) {
@@ -486,14 +510,8 @@ static int save_app_settings_and_shm(void) {
         close(fd);
         if (p != MAP_FAILED) {
             UsbEqShm *dst = (UsbEqShm *)p;
-            uint32_t next_ver = 1;
-            int32_t sw_act = 0;
-            float sw_gain = 1.0f;
-            if (dst->magic == USBEQ_MAGIC && dst->abi_ver == USBEQ_ABI_VER) {
-                next_ver = dst->version + 1;
-                sw_act = dst->sw_vol_active;
-                sw_gain = dst->sw_vol_gain;
-            }
+            int is_init = (dst->magic == USBEQ_MAGIC && dst->abi_ver == USBEQ_ABI_VER);
+            uint32_t next_ver = is_init ? (dst->version + 1) : 1;
             dst->magic = USBEQ_MAGIC;
             dst->abi_ver = USBEQ_ABI_VER;
             dst->enabled = g_settings.eq_enabled ? 1 : 0;
@@ -504,8 +522,10 @@ static int save_app_settings_and_shm(void) {
             for (int i = 0; i < USBLINK_MAX_BANDS; i++) {
                 dst->bands[i] = g_settings.bands[i];
             }
-            dst->sw_vol_active = sw_act;
-            dst->sw_vol_gain = sw_gain;
+            if (!is_init) {
+                dst->sw_vol_active = 0;
+                dst->sw_vol_gain = 1.0f;
+            }
             __sync_synchronize();
             dst->version = next_ver;
             munmap(dst, sizeof(UsbEqShm));
@@ -642,7 +662,7 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
                         UsbHotplugEvent *out_event) {
     if (out_event) *out_event = USB_HOTPLUG_NONE;
 
-    unsigned int iv = screen_off ? 15000u : 2000u;
+    unsigned int iv = screen_off ? (g_state.connected ? 1500u : 10000u) : 2000u;
     if (!force && g_last_poll_ms != 0 && (now_ms - g_last_poll_ms) < iv) {
         return;
     }
@@ -738,10 +758,98 @@ int usbaudio_link_launch_daemon(void) {
     for (int i = 0; i < 15; i++) {
         usbaudio_link_poll(0, 0, 1, NULL);
         if (g_state.daemon_alive) return 0;
-        usleep(100000);
+        struct timespec ts = {0, 100000000L};
+        nanosleep(&ts, NULL);
     }
     usbaudio_link_poll(0, 0, 1, NULL);
     return g_state.daemon_alive ? 0 : -1;
+}
+
+static volatile int g_launch_status = 0; /* 0=idle, 1=launching, 2=ok, 3=fail */
+static pthread_mutex_t g_launch_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void *launch_daemon_thread(void *arg) {
+    (void)arg;
+    char script[320] = "";
+    char dir[256] = "";
+    if (!detect_installed_appdir(dir, sizeof(dir))) {
+        pthread_mutex_lock(&g_launch_mu);
+        g_launch_status = 3;
+        pthread_mutex_unlock(&g_launch_mu);
+        return NULL;
+    }
+    snprintf(script, sizeof(script), "%s/scripts/daemon.sh", dir);
+    if (access(script, F_OK) != 0) {
+        pthread_mutex_lock(&g_launch_mu);
+        g_launch_status = 3;
+        pthread_mutex_unlock(&g_launch_mu);
+        return NULL;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        pthread_mutex_lock(&g_launch_mu);
+        g_launch_status = 3;
+        pthread_mutex_unlock(&g_launch_mu);
+        return NULL;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execl("/bin/sh", "sh", script, "boot", (char *)NULL);
+        _exit(127);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+    int alive = 0;
+    for (int i = 0; i < 15; i++) {
+        if (detect_daemon_pid() > 0 && access(USBEQ_STATE_PATH, R_OK) == 0) {
+            alive = 1;
+            break;
+        }
+        struct timespec ts = {0, 100000000L};
+        nanosleep(&ts, NULL);
+    }
+    pthread_mutex_lock(&g_launch_mu);
+    g_launch_status = alive ? 2 : 3;
+    pthread_mutex_unlock(&g_launch_mu);
+    return NULL;
+}
+
+int usbaudio_link_launch_daemon_async(void) {
+    pthread_mutex_lock(&g_launch_mu);
+    if (g_launch_status == 1) {
+        pthread_mutex_unlock(&g_launch_mu);
+        return 0;
+    }
+    g_launch_status = 1;
+    pthread_mutex_unlock(&g_launch_mu);
+    pthread_t th;
+    if (pthread_create(&th, NULL, launch_daemon_thread, NULL) != 0) {
+        pthread_mutex_lock(&g_launch_mu);
+        g_launch_status = 3;
+        pthread_mutex_unlock(&g_launch_mu);
+        return -1;
+    }
+    pthread_detach(th);
+    return 0;
+}
+
+int usbaudio_link_launch_status(int consume_done) {
+    pthread_mutex_lock(&g_launch_mu);
+    int st = g_launch_status;
+    if (consume_done && (st == 2 || st == 3)) {
+        g_launch_status = 0;
+    }
+    pthread_mutex_unlock(&g_launch_mu);
+    return st;
 }
 
 static int infer_bit_depth_from_fmt(const char *fmt) {
@@ -909,6 +1017,8 @@ int usbaudio_link_get_dac_detail(UsbDacDetail *out) {
 void usbaudio_link_get_state(UsbLinkState *out) {
     if (!out) return;
     *out = g_state;
+    snprintf(out->active_preset_name, sizeof(out->active_preset_name), "%s",
+             localized_preset_name(out->active_preset_idx));
 }
 
 int usbaudio_link_is_eq_ready(const UsbLinkConfig *cfg) {
@@ -923,8 +1033,7 @@ int usbaudio_link_preset_count(void) {
 }
 
 const char *usbaudio_link_preset_name(int idx) {
-    if (idx < 0 || idx >= g_preset_count) return "平直原声 (Flat)";
-    return g_presets[idx].name;
+    return localized_preset_name(idx);
 }
 
 const char *usbaudio_link_preset_id(int idx) {

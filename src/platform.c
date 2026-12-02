@@ -16,6 +16,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -99,8 +100,7 @@ static void system_daemons_resume(void) {
 static int  bl_saved = -1;
 static int  bl_default = 128;
 static int  bl_via_ioctl = 0;
-static char scr_off_cmd[200];
-static char scr_on_cmd[200];
+static int  g_in_foreground = 0;
 
 /* screen_blank MUST NEVER be used: writing /sys/class/graphics/fb0/blank hides Stock OS overlays. */
 static int screen_ioctl = 1;
@@ -184,20 +184,16 @@ static int disp_set_brightness(int v) { /* DISP_LCD_SET_BRIGHTNESS=0x102 */
 }
 
 static void panel_power(int on) {
-    const char *cmd = on ? scr_on_cmd : scr_off_cmd;
-    if (cmd[0]) {
-        if (system(cmd)) {}
-    }
     if (screen_backlight) disp_backlight(on);
 }
 
 void platform_set_display_opts(int use_ioctl, int use_backlight, int default_bl,
                                const char *off_cmd, const char *on_cmd) {
+    (void)off_cmd;
+    (void)on_cmd;
     screen_ioctl = use_ioctl != 0;
     screen_backlight = use_backlight != 0;
     if (default_bl > 0 && default_bl <= 255) bl_default = default_bl;
-    if (off_cmd) snprintf(scr_off_cmd, sizeof(scr_off_cmd), "%s", off_cmd);
-    if (on_cmd)  snprintf(scr_on_cmd, sizeof(scr_on_cmd), "%s", on_cmd);
 }
 
 void platform_set_dim_opts(int dim_bl, int overlay_alpha, int led_dim_pct) {
@@ -222,9 +218,9 @@ void platform_disp_set_brightness(int v) {
 static void capture_saved_brightness(void) {
     if (bl_saved > 0) return;
     int dv = screen_ioctl ? disp_get_brightness() : -1;
-    bl_via_ioctl = (dv > 0 && dv <= 255);
+    bl_via_ioctl = (dv >= 0 && dv <= 255);
     if (bl_via_ioctl) {
-        bl_saved = dv;
+        bl_saved = (dv > 0) ? dv : bl_default;
     } else {
         int v = bl_read();
         bl_saved = (v > 0) ? v : bl_default;
@@ -301,7 +297,7 @@ static int     led_saved_scale[3] = { -1, -1, -1 };
 static int     led_saved_anim_en = -1;
 static int     led_saved_valid = 0;
 static LedMode led_cfg_mode = LED_MODE_VU;
-static int     led_screen_off_dark = 1;
+static int     led_screen_off_dark = 0;
 static int     led_hw_state = 0; /* 0 = stock, 1 = active frame/sync, 2 = forced off */
 static int     led_has_frame = -1;
 static char    led_last_frame[256] = "";
@@ -366,16 +362,27 @@ static void led_write_all_off(void) {
 }
 
 static int led_read_stock_switch(void) {
+    static time_t last_mtime = 0;
+    static off_t  last_size = -1;
+    static int    cached_val = 1;
+    struct stat st;
+    if (stat("/mnt/UDISK/system.json", &st) != 0) return 1;
+    if (last_size >= 0 && st.st_mtime == last_mtime && st.st_size == last_size) {
+        return cached_val;
+    }
     FILE *f = fopen("/mnt/UDISK/system.json", "r");
-    if (!f) return 1;
+    if (!f) return cached_val;
     char buf[8192];
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     buf[n] = '\0';
     fclose(f);
+    last_mtime = st.st_mtime;
+    last_size = st.st_size;
     char *p = strstr(buf, "\"ledswitch\"");
-    if (!p) return 1;
+    if (!p) { cached_val = 1; return 1; }
     p = strchr(p, ':');
-    return p ? (atoi(p + 1) != 0) : 1;
+    cached_val = p ? (atoi(p + 1) != 0) : 1;
+    return cached_val;
 }
 
 void platform_led_init(void) {
@@ -433,7 +440,7 @@ void platform_led_set_mode(LedMode mode) {
     led_cfg_mode = mode;
     led_last_frame[0] = '\0';
     led_last_ms = 0;
-    if (led_cfg_mode == LED_MODE_OFF) {
+    if (led_cfg_mode == LED_MODE_OFF && g_in_foreground && led_saved_valid) {
         led_hw_state = 2;
         led_write_all_off();
     }
@@ -479,24 +486,28 @@ void platform_led_update(SDL_Color accent, float vu_l, float vu_r, int playing,
     if (led_has_frame < 0) platform_led_init();
     Uint32 now = SDL_GetTicks();
 
-    if (!led_json_ms || (now - led_json_ms) >= 5000u) {
-        led_json_ms = now | 1u;
-        led_stock_on = led_read_stock_switch();
-    }
-
     int low_bat = (bat_pct >= 0 && bat_pct <= 10 && !charging);
-    if (in_bg || low_bat || !led_stock_on) {
+    if (in_bg || low_bat) {
         if (led_hw_state != 0) platform_led_shutdown();
         return;
     }
 
     int want_off = (led_cfg_mode == LED_MODE_OFF) ||
-                   (g_screen_off && platform_eco_get_mode() == ECO_MODE_EXTREME);
+                   (g_screen_off && (led_screen_off_dark || platform_eco_get_mode() == ECO_MODE_EXTREME));
     if (want_off) {
         if (led_hw_state != 2) {
             led_hw_state = 2;
             led_write_all_off();
         }
+        return;
+    }
+
+    if (!led_json_ms || (now - led_json_ms) >= 5000u) {
+        led_json_ms = now | 1u;
+        led_stock_on = led_read_stock_switch();
+    }
+    if (!led_stock_on) {
+        if (led_hw_state != 0) platform_led_shutdown();
         return;
     }
 
@@ -892,7 +903,6 @@ static int          g_pwr_fd = -1;
 static int          g_pwr_down = 0;
 static unsigned int g_pwr_down_ms = 0;
 static int          g_pwr_long_fired = 0;
-static int          g_in_foreground = 0;
 
 static int open_powerkey_evdev(void) {
     for (int i = 0; i < 8; i++) {
@@ -1017,7 +1027,7 @@ void platform_leave_foreground(void) {
 }
 
 void platform_poweroff(void) {
-    if (system("sync") != 0) {}
+    sync();
     execl("/sbin/poweroff", "poweroff", (char *)NULL);
     execl("/usr/sbin/poweroff", "poweroff", (char *)NULL);
 }

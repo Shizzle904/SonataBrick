@@ -18,6 +18,7 @@
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -37,6 +38,8 @@ typedef struct {
     double  dur, offset;
     int     src_rate, src_bits, src_ch, src_kbps;
     char    src_codec[24];
+    float   rg_track_gain;
+    float   rg_album_gain;
 } Mark;
 
 static uint8_t         *ring_buf;
@@ -63,7 +66,7 @@ static int              nmarks;
 static Mark             cur;
 static int              cur_valid;
 static int             *order, *base;
-static int              norder, nbase, dec_pos;
+static int              norder, nbase, queue_cap, dec_pos;
 static SDL_AudioDeviceID dev;
 static pthread_t        dec_thr;
 static EngineAudioConfig audio_cfg;
@@ -75,6 +78,14 @@ static volatile int   vu_enabled = 1;
 static volatile int   vu_dyn_reset = 1;
 static volatile float vu_l = 0.0f;
 static volatile float vu_r = 0.0f;
+
+/* ---- U1 / U7 / U8: master gain, sleep boundary stop, ReplayGain, EQ bypass ---- */
+static volatile float          master_gain = 1.0f;
+static volatile int            eq_bypass = 0;
+static volatile ReplayGainMode rg_mode = RG_OFF;
+static int                     sleep_stop_mode = 0; /* 0=off, 1=after track, 2=after album */
+static char                    sleep_stop_album[128] = "";
+static volatile int            sleep_stop_fired = 0;
 
 /* ---- diagnostics ---- */
 static volatile int dbg_underruns, dbg_late, dbg_late_max, dbg_lockwait, dbg_lock_max, dbg_fill_min = 1 << 30, dbg_grace;
@@ -89,69 +100,132 @@ static int64_t now_us(void) {
     return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
 }
 
-/* ---------------- 10-band equalizer ---------------- */
+/* ---------------- 10-band equalizer (P3: 64-bit DSP, compacted active bands, ramp, 0.96 soft clip) ---------------- */
 #define EQ_BANDS 10
-static const float EQ_FREQ[EQ_BANDS] = { 31.f, 62.f, 125.f, 250.f, 500.f, 1000.f, 2000.f, 4000.f, 8000.f, 16000.f };
-typedef struct { float b0, b1, b2, a1, a2; } Biquad;
-typedef struct { int active; float pre; char on[EQ_BANDS]; Biquad bq[EQ_BANDS]; } EqSet;
-static EqSet        eq_sets[2];
-static volatile int eq_cur;
-static float        eq_gain[EQ_BANDS];
-static float        eq_z[2][EQ_BANDS][2];
-static int          eq_rate = DEFAULT_OUT_RATE;
+static const double EQ_FREQ[EQ_BANDS] = { 31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0 };
+typedef struct { double b0, b1, b2, a1, a2; } Biquad;
+typedef struct {
+    int    n_active;
+    double pre;
+    int    band_idx[EQ_BANDS];
+    Biquad active_bq[EQ_BANDS];
+} EqSet;
+static EqSet            eq_sets[2];
+static volatile int     eq_cur;
+static volatile int     eq_z_reset;
+static pthread_mutex_t  eq_mu = PTHREAD_MUTEX_INITIALIZER;
+static float            eq_gain[EQ_BANDS];
+static double           eq_z[2][EQ_BANDS][2];
+static int              eq_rate = DEFAULT_OUT_RATE;
 
-static void eq_rebuild_for_rate(int rate) {
+static void eq_rebuild_for_rate_locked(int rate) {
     if (rate < 8000) rate = DEFAULT_OUT_RATE;
     eq_rate = rate;
     EqSet *e = &eq_sets[1 - eq_cur];
-    float maxg = 0.f;
-    int any = 0;
+    double maxg = 0.0;
+    int na = 0;
     for (int k = 0; k < EQ_BANDS; k++) {
-        float g = eq_gain[k];
-        float freq = EQ_FREQ[k];
-        if (freq >= rate * 0.45f) {
-            e->on[k] = 0;
-            continue;
-        }
-        e->on[k] = fabsf(g) >= 0.05f;
-        if (e->on[k]) any = 1;
+        double g = (double)eq_gain[k];
+        double freq = EQ_FREQ[k];
+        if (freq >= (double)rate * 0.45) continue;
+        if (fabs(g) < 0.05) continue;
         if (g > maxg) maxg = g;
-        float A = powf(10.f, g / 40.f);
-        float w0 = 2.f * (float)M_PI * freq / (float)rate;
-        float al = sinf(w0) / (2.f * 1.41f);
-        float c = cosf(w0);
-        float a0 = 1.f + al / A;
-        e->bq[k].b0 = (1.f + al * A) / a0;
-        e->bq[k].b1 = -2.f * c / a0;
-        e->bq[k].b2 = (1.f - al * A) / a0;
-        e->bq[k].a1 = -2.f * c / a0;
-        e->bq[k].a2 = (1.f - al / A) / a0;
+        double A = pow(10.0, g / 40.0);
+        double w0 = 2.0 * M_PI * freq / (double)rate;
+        double al = sin(w0) / (2.0 * 1.41);
+        double c = cos(w0);
+        double a0 = 1.0 + al / A;
+        e->band_idx[na] = k;
+        e->active_bq[na].b0 = (1.0 + al * A) / a0;
+        e->active_bq[na].b1 = -2.0 * c / a0;
+        e->active_bq[na].b2 = (1.0 - al * A) / a0;
+        e->active_bq[na].a1 = -2.0 * c / a0;
+        e->active_bq[na].a2 = (1.0 - al / A) / a0;
+        na++;
     }
-    e->active = any;
-    e->pre = powf(10.f, -maxg / 20.f);
+    e->n_active = na;
+    e->pre = pow(10.0, -maxg / 20.0);
     __sync_synchronize();
     eq_cur = 1 - eq_cur;
 }
 
+static void eq_rebuild_for_rate(int rate) {
+    pthread_mutex_lock(&eq_mu);
+    eq_rebuild_for_rate_locked(rate);
+    pthread_mutex_unlock(&eq_mu);
+}
+
 void engine_eq_set(int band, float db) {
     if (band < 0 || band >= EQ_BANDS) return;
+    pthread_mutex_lock(&eq_mu);
     eq_gain[band] = db < -12.f ? -12.f : db > 12.f ? 12.f : db;
-    eq_rebuild_for_rate(out_rate);
+    eq_rebuild_for_rate_locked(out_rate);
+    pthread_mutex_unlock(&eq_mu);
 }
 float engine_eq_get(int band) { return band >= 0 && band < EQ_BANDS ? eq_gain[band] : 0.f; }
 void engine_eq_reset(void) {
+    pthread_mutex_lock(&eq_mu);
     for (int k = 0; k < EQ_BANDS; k++) eq_gain[k] = 0.f;
-    memset(eq_z, 0, sizeof(eq_z));
-    eq_rebuild_for_rate(out_rate);
+    eq_z_reset = 1;
+    eq_rebuild_for_rate_locked(out_rate);
+    pthread_mutex_unlock(&eq_mu);
+}
+void engine_set_eq_bypass(int bypass) { eq_bypass = (bypass != 0); }
+int  engine_get_eq_bypass(void) { return eq_bypass ? 1 : 0; }
+int  engine_has_active_eq(void) {
+    for (int k = 0; k < EQ_BANDS; k++) {
+        if (fabsf(eq_gain[k]) >= 0.05f) return 1;
+    }
+    return 0;
 }
 
-static inline float eq_sample(const EqSet *e, int c, float x) {
-    x *= e->pre;
-    for (int k = 0; k < EQ_BANDS; k++) {
-        if (!e->on[k]) continue;
-        const Biquad *q = &e->bq[k];
-        float *z = eq_z[c][k];
-        float y = q->b0 * x + z[0];
+void engine_set_master_gain(float gain) {
+    if (gain < 0.0f) gain = 0.0f;
+    if (gain > 1.0f) gain = 1.0f;
+    master_gain = gain;
+}
+float engine_get_master_gain(void) { return master_gain; }
+
+void engine_set_stop_after(int mode, const char *album_name) {
+    pthread_mutex_lock(&mu);
+    sleep_stop_mode = (mode >= 0 && mode <= 2) ? mode : 0;
+    if (album_name && album_name[0]) snprintf(sleep_stop_album, sizeof(sleep_stop_album), "%s", album_name);
+    else sleep_stop_album[0] = '\0';
+    sleep_stop_fired = 0;
+    pthread_mutex_unlock(&mu);
+}
+
+int engine_consume_sleep_stop(void) {
+    int f = sleep_stop_fired;
+    if (f) sleep_stop_fired = 0;
+    return f;
+}
+
+void engine_set_replaygain_mode(ReplayGainMode mode) {
+    if ((int)mode < 0 || mode >= RG_COUNT) mode = RG_OFF;
+    rg_mode = mode;
+}
+ReplayGainMode engine_get_replaygain_mode(void) { return rg_mode; }
+
+static inline double eq_soft_clip(double x) {
+    if (x > 0.96) {
+        double d = (x - 0.96) / 0.04;
+        return 0.96 + 0.04 * (d / (1.0 + d));
+    }
+    if (x < -0.96) {
+        double d = (-0.96 - x) / 0.04;
+        return -0.96 - 0.04 * (d / (1.0 + d));
+    }
+    return x;
+}
+
+static inline double eq_sample_64(const EqSet *e, int c, double x, double pre) {
+    x *= pre;
+    int na = e->n_active;
+    for (int k = 0; k < na; k++) {
+        const Biquad *q = &e->active_bq[k];
+        double *z = eq_z[c][e->band_idx[k]];
+        double y = q->b0 * x + z[0];
         z[0] = q->b1 * x - q->a1 * y + z[1];
         z[1] = q->b2 * x - q->a2 * y;
         x = y;
@@ -159,35 +233,94 @@ static inline float eq_sample(const EqSet *e, int c, float x) {
     return x;
 }
 
-static void eq_process(Uint8 *stream, int n, SDL_AudioFormat fmt) {
+static void eq_process(Uint8 *stream, int n, SDL_AudioFormat fmt, int rate) {
+    static double eq_mix = 0.0;
+    static double eq_pre_cur = 1.0;
+
+    if (__sync_lock_test_and_set(&eq_z_reset, 0)) {
+        memset(eq_z, 0, sizeof(eq_z));
+    }
     const EqSet *e = &eq_sets[eq_cur];
-    if (!e->active) return;
+    int target_on = (!eq_bypass && e->n_active > 0) ? 1 : 0;
+    double target_mix = target_on ? 1.0 : 0.0;
+    double target_pre = target_on ? e->pre : 1.0;
+
+    if (!target_on && eq_mix <= 1e-4) {
+        eq_mix = 0.0;
+        eq_pre_cur = 1.0;
+        return;
+    }
+
+    int ramp_n = (rate > 0) ? (rate * 8 / 1000) : 352;
+    if (ramp_n < 16) ramp_n = 16;
+    double mix_step = 1.0 / (double)ramp_n;
+    double pre_step = 1.0 / (double)ramp_n;
+    int steady = (target_on && eq_mix >= 1.0 - 1e-6 && fabs(eq_pre_cur - target_pre) < 1e-6);
+
     if (fmt == AUDIO_F32SYS) {
         float *s = (float *)stream;
         for (int i = 0; i < n; i++) {
+            if (!steady) {
+                if (eq_mix < target_mix) { eq_mix += mix_step; if (eq_mix > target_mix) eq_mix = target_mix; }
+                else if (eq_mix > target_mix) { eq_mix -= mix_step; if (eq_mix < target_mix) eq_mix = target_mix; }
+                double dp = target_pre - eq_pre_cur;
+                if (fabs(dp) <= pre_step) eq_pre_cur = target_pre;
+                else eq_pre_cur += (dp > 0.0 ? pre_step : -pre_step);
+            }
             for (int c = 0; c < 2; c++) {
-                float x = eq_sample(e, c, s[i * 2 + c]);
-                if (x > 1.0f) x = 1.0f; else if (x < -1.0f) x = -1.0f;
-                s[i * 2 + c] = x;
+                double dry = (double)s[i * 2 + c];
+                double wet = eq_sample_64(e, c, dry, eq_pre_cur);
+                double out = steady ? wet : (dry + (wet - dry) * eq_mix);
+                s[i * 2 + c] = (float)eq_soft_clip(out);
             }
         }
     } else if (fmt == AUDIO_S32SYS) {
         int32_t *s = (int32_t *)stream;
-        const float inv = 1.0f / 2147483648.0f;
+        const double inv = 1.0 / 2147483648.0;
         for (int i = 0; i < n; i++) {
+            if (!steady) {
+                if (eq_mix < target_mix) { eq_mix += mix_step; if (eq_mix > target_mix) eq_mix = target_mix; }
+                else if (eq_mix > target_mix) { eq_mix -= mix_step; if (eq_mix < target_mix) eq_mix = target_mix; }
+                double dp = target_pre - eq_pre_cur;
+                if (fabs(dp) <= pre_step) eq_pre_cur = target_pre;
+                else eq_pre_cur += (dp > 0.0 ? pre_step : -pre_step);
+            }
             for (int c = 0; c < 2; c++) {
-                float x = eq_sample(e, c, (float)s[i * 2 + c] * inv);
-                if (x > 0.999999f) x = 0.999999f; else if (x < -1.0f) x = -1.0f;
-                s[i * 2 + c] = (int32_t)(x * 2147483647.0f);
+                double dry = (double)s[i * 2 + c] * inv;
+                double wet = eq_sample_64(e, c, dry, eq_pre_cur);
+                double out = eq_soft_clip(steady ? wet : (dry + (wet - dry) * eq_mix));
+                double scaled = out * 2147483647.0;
+                s[i * 2 + c] = (int32_t)(scaled > 2147483647.0 ? 2147483647 : scaled < -2147483648.0 ? (-2147483647 - 1) : scaled);
             }
         }
     } else {
         int16_t *s = (int16_t *)stream;
+        const double inv = 1.0 / 32768.0;
         for (int i = 0; i < n; i++) {
-            for (int c = 0; c < 2; c++) {
-                float x = eq_sample(e, c, (float)s[i * 2 + c]);
-                s[i * 2 + c] = (int16_t)(x > 32767.f ? 32767 : x < -32768.f ? -32768 : x);
+            if (!steady) {
+                if (eq_mix < target_mix) { eq_mix += mix_step; if (eq_mix > target_mix) eq_mix = target_mix; }
+                else if (eq_mix > target_mix) { eq_mix -= mix_step; if (eq_mix < target_mix) eq_mix = target_mix; }
+                double dp = target_pre - eq_pre_cur;
+                if (fabs(dp) <= pre_step) eq_pre_cur = target_pre;
+                else eq_pre_cur += (dp > 0.0 ? pre_step : -pre_step);
             }
+            for (int c = 0; c < 2; c++) {
+                double dry = (double)s[i * 2 + c] * inv;
+                double wet = eq_sample_64(e, c, dry, eq_pre_cur);
+                double out = eq_soft_clip(steady ? wet : (dry + (wet - dry) * eq_mix));
+                double scaled = out * 32767.0;
+                s[i * 2 + c] = (int16_t)(scaled > 32767.0 ? 32767 : scaled < -32768.0 ? -32768 : scaled);
+            }
+        }
+    }
+
+    /* End-of-block denormal flush (|z| < 1e-18) */
+    int na = e->n_active;
+    for (int c = 0; c < 2; c++) {
+        for (int k = 0; k < na; k++) {
+            int b = e->band_idx[k];
+            if (fabs(eq_z[c][b][0]) < 1e-18) eq_z[c][b][0] = 0.0;
+            if (fabs(eq_z[c][b][1]) < 1e-18) eq_z[c][b][1] = 0.0;
         }
     }
 }
@@ -315,6 +448,13 @@ static int open_sdl_audio_device_locked(const EngineAudioConfig *cfg, int target
 
     int bpf = (have.format == AUDIO_F32SYS || have.format == AUDIO_S32SYS) ? 8 : 4;
     pthread_mutex_lock(&mu);
+    if (cur_valid && out_rate > 0) {
+        double el = cur.offset + (double)(rd_pos - cur.frame) / (double)out_rate;
+        if (el < 0.0) el = 0.0;
+        if (cur.dur > 0.0 && el > cur.dur) el = cur.dur;
+        cur.offset = el;
+        cur.frame = 0;
+    }
     out_rate = have.freq > 0 ? have.freq : DEFAULT_OUT_RATE;
     out_format = have.format;
     out_bytes_per_frame = bpf;
@@ -329,7 +469,7 @@ static int open_sdl_audio_device_locked(const EngineAudioConfig *cfg, int target
     dbg_grace = 12;
     pthread_mutex_unlock(&mu);
 
-    memset(eq_z, 0, sizeof(eq_z));
+    eq_z_reset = 1;
     eq_rebuild_for_rate(out_rate);
 
     dev = opened;
@@ -344,7 +484,7 @@ static int open_sdl_audio_device_locked(const EngineAudioConfig *cfg, int target
 /* ---------- audio callback ---------- */
 static void audio_cb(void *ud, Uint8 *stream, int len) {
     (void)ud;
-    static int rt_done;
+    static __thread int rt_done = 0;
     if (!rt_done) {
         rt_done = 1;
         struct sched_param sp;
@@ -379,6 +519,7 @@ static void audio_cb(void *ud, Uint8 *stream, int len) {
         if (n < want && cur_valid && !(dec_finished && avail == 0)) dbg_underruns++;
     }
 
+    int64_t rd_before = rd_pos;
     if (n > 0) {
         int idx = (int)(rd_pos & (cap - 1));
         int first = cap - idx;
@@ -392,28 +533,101 @@ static void audio_cb(void *ud, Uint8 *stream, int len) {
     if (n < want) {
         memset(stream + (size_t)n * (size_t)bpf, 0, (size_t)(want - n) * (size_t)bpf);
     }
-    cb_time_us = t0;
-    cb_rd = rd_pos;
 
+    int stop_hit = 0;
     while (nmarks > 0 && marks[0].frame <= rd_pos) {
+        if (cur_valid && sleep_stop_mode > 0) {
+            int boundary = (sleep_stop_mode == 1);
+            if (!boundary && sleep_stop_mode == 2 &&
+                marks[0].song >= 0 && marks[0].song < g_nsongs) {
+                if (strcasecmp(g_songs[marks[0].song].album, sleep_stop_album) != 0) {
+                    boundary = 1;
+                }
+            }
+            if (boundary) {
+                int cut = (int)(marks[0].frame - rd_before);
+                if (cut < 0) cut = 0;
+                if (cut > n) cut = n;
+                if (cut < want) {
+                    memset(stream + (size_t)cut * (size_t)bpf, 0, (size_t)(want - cut) * (size_t)bpf);
+                }
+                rd_pos = marks[0].frame;
+                n = cut;
+                paused = 1;
+                sleep_stop_mode = 0;
+                sleep_stop_fired = 1;
+                stop_hit = 1;
+            }
+        }
         cur = marks[0];
         cur_valid = 1;
         memmove(&marks[0], &marks[1], (size_t)(nmarks - 1) * sizeof(Mark));
         nmarks--;
         g_track_changed = 1;
         vu_dyn_reset = 1;
+        if (stop_hit) break;
     }
+    cb_time_us = t0;
+    cb_rd = rd_pos;
     if (dec_finished && !ended && nmarks == 0 && rd_pos == wr_pos) {
         ended = 1;
         paused = 1;
         g_track_changed = 1;
+        if (sleep_stop_mode > 0) {
+            sleep_stop_mode = 0;
+            sleep_stop_fired = 1;
+        }
+    }
+    float cur_rg_gain = 1.0f;
+    if (cur_valid) {
+        ReplayGainMode m = rg_mode;
+        if (m == RG_TRACK && cur.rg_track_gain > 0.01f) cur_rg_gain = cur.rg_track_gain;
+        else if (m == RG_ALBUM && cur.rg_album_gain > 0.01f) cur_rg_gain = cur.rg_album_gain;
+        else if (m == RG_ALBUM && cur.rg_track_gain > 0.01f) cur_rg_gain = cur.rg_track_gain;
     }
     if (n > 0 && (wr_pos - rd_pos) < ring_wake_low) {
         pthread_cond_signal(&cv_space);
     }
     pthread_mutex_unlock(&mu);
 
-    if (n > 0) eq_process(stream, n, fmt);
+    if (n > 0) eq_process(stream, n, fmt, rate);
+
+    /* U1 / U7: Smooth master gain (sleep timer fade-out) * ReplayGain scaling */
+    static float prev_gain = 1.0f;
+    float target_gain = master_gain * cur_rg_gain;
+    if (target_gain < 0.0f) target_gain = 0.0f;
+    if (target_gain > 3.0f) target_gain = 3.0f;
+    if (n > 0 && (fabsf(target_gain - 1.0f) > 0.0005f || fabsf(prev_gain - 1.0f) > 0.0005f)) {
+        float g0 = prev_gain;
+        float step = (target_gain - g0) / (float)n;
+        if (fmt == AUDIO_F32SYS) {
+            float *s = (float *)stream;
+            for (int i = 0; i < n; i++) {
+                float g = g0 + step * (float)i;
+                float l = s[i * 2] * g, r = s[i * 2 + 1] * g;
+                s[i * 2]     = l > 1.0f ? 1.0f : l < -1.0f ? -1.0f : l;
+                s[i * 2 + 1] = r > 1.0f ? 1.0f : r < -1.0f ? -1.0f : r;
+            }
+        } else if (fmt == AUDIO_S32SYS) {
+            int32_t *s = (int32_t *)stream;
+            for (int i = 0; i < n; i++) {
+                float g = g0 + step * (float)i;
+                double l = (double)s[i * 2] * (double)g;
+                double r = (double)s[i * 2 + 1] * (double)g;
+                s[i * 2]     = l > 2147483647.0 ? 2147483647 : l < -2147483648.0 ? (-2147483647 - 1) : (int32_t)l;
+                s[i * 2 + 1] = r > 2147483647.0 ? 2147483647 : r < -2147483648.0 ? (-2147483647 - 1) : (int32_t)r;
+            }
+        } else {
+            int16_t *s = (int16_t *)stream;
+            for (int i = 0; i < n; i++) {
+                float g = g0 + step * (float)i;
+                float l = (float)s[i * 2] * g, r = (float)s[i * 2 + 1] * g;
+                s[i * 2]     = (int16_t)(l > 32767.f ? 32767 : l < -32768.f ? -32768 : l);
+                s[i * 2 + 1] = (int16_t)(r > 32767.f ? 32767 : r < -32768.f ? -32768 : r);
+            }
+        }
+    }
+    prev_gain = target_gain;
 
     /* Adaptive loudness / dynamic-range stereo VU outside lock for RGB LED reactivity */
     static float sm_l = 0.0f, sm_r = 0.0f;
@@ -552,6 +766,50 @@ static int emit(int gen, SwrContext *swr, AVCodecContext *cc, AVFrame *fr,
     return ring_write(gen, *buf, n, cur_bpf);
 }
 
+static const char *av_tag_lookup(AVFormatContext *fc, AVStream *st, const char *key) {
+    AVDictionaryEntry *e = av_dict_get(fc->metadata, key, NULL, 0);
+    if (e && e->value && e->value[0]) return e->value;
+    if (st) {
+        e = av_dict_get(st->metadata, key, NULL, 0);
+        if (e && e->value && e->value[0]) return e->value;
+    }
+    return NULL;
+}
+
+static float rg_db_to_linear(float db, float peak) {
+    if (db < -24.0f) db = -24.0f;
+    if (db > 12.0f) db = 12.0f;
+    float g = powf(10.0f, db / 20.0f);
+    if (peak > 0.01f && g * peak > 1.0f) g = 1.0f / peak;
+    if (g < 0.1f) g = 0.1f;
+    if (g > 3.0f) g = 3.0f;
+    return g;
+}
+
+static void parse_replaygain_tags(AVFormatContext *fc, AVStream *st, float *out_track, float *out_album) {
+    *out_track = 1.0f;
+    *out_album = 1.0f;
+    const char *tg = av_tag_lookup(fc, st, "REPLAYGAIN_TRACK_GAIN");
+    const char *tp = av_tag_lookup(fc, st, "REPLAYGAIN_TRACK_PEAK");
+    const char *ag = av_tag_lookup(fc, st, "REPLAYGAIN_ALBUM_GAIN");
+    const char *ap = av_tag_lookup(fc, st, "REPLAYGAIN_ALBUM_PEAK");
+    float tpeak = tp ? (float)atof(tp) : 0.0f;
+    float apeak = ap ? (float)atof(ap) : 0.0f;
+    if (tg) {
+        *out_track = rg_db_to_linear((float)atof(tg), tpeak);
+    } else {
+        const char *r128t = av_tag_lookup(fc, st, "R128_TRACK_GAIN");
+        if (r128t) *out_track = rg_db_to_linear((float)atof(r128t) / 256.0f + 5.0f, 0.0f);
+    }
+    if (ag) {
+        *out_album = rg_db_to_linear((float)atof(ag), apeak);
+    } else {
+        const char *r128a = av_tag_lookup(fc, st, "R128_ALBUM_GAIN");
+        if (r128a) *out_album = rg_db_to_linear((float)atof(r128a) / 256.0f + 5.0f, 0.0f);
+        else *out_album = *out_track;
+    }
+}
+
 static void format_codec_name(const AVCodec *codec, char out[24]) {
     const char *nm = (codec && codec->name) ? codec->name : "AUDIO";
     if (!strncmp(nm, "pcm_", 4)) nm = "PCM";
@@ -668,6 +926,7 @@ static int decode_track(int gen, int pos, double seek) {
     int64_t br = fc->bit_rate > 0 ? fc->bit_rate : cc->bit_rate;
     mk.src_kbps = (br > 0) ? (int)(br / 1000) : 0;
     format_codec_name(codec, mk.src_codec);
+    parse_replaygain_tags(fc, fc->streams[si], &mk.rg_track_gain, &mk.rg_album_gain);
 
     if (!push_mark(gen, &mk)) { result = 0; goto end; }
 
@@ -779,12 +1038,35 @@ static void shuffle_order(void) {
         int t = order[i]; order[i] = order[j]; order[j] = t;
     }
 }
-static void set_base(const int *songs, int n) {
-    if (!songs) { n = g_nsongs; for (int i = 0; i < n; i++) base[i] = i; }
-    else memcpy(base, songs, (size_t)n * sizeof(int));
+static int ensure_queue_cap(int need) { /* mu held */
+    if (need <= 0) need = 1;
+    if (need <= queue_cap && order && base) return 1;
+    int ncap = queue_cap > 0 ? queue_cap : 64;
+    while (ncap < need) ncap = (ncap < (1 << 20)) ? (ncap * 2) : need;
+    int *no = realloc(order, (size_t)ncap * sizeof(int));
+    if (!no) return 0;
+    order = no;
+    int *nb = realloc(base, (size_t)ncap * sizeof(int));
+    if (!nb) return 0;
+    base = nb;
+    queue_cap = ncap;
+    return 1;
+}
+static int set_base(const int *songs, int n) {
+    if (!songs) n = g_nsongs;
+    if (n <= 0) { nbase = 0; return 0; }
+    if (!ensure_queue_cap(n)) { nbase = 0; return 0; }
+    if (!songs) {
+        for (int i = 0; i < n; i++) base[i] = i;
+    } else {
+        memcpy(base, songs, (size_t)n * sizeof(int));
+    }
     nbase = n;
+    return 1;
 }
 static int order_build(int startpos) {
+    if (nbase <= 0 || !order || !base) { norder = 0; return 0; }
+    if (startpos < 0 || startpos >= nbase) startpos = 0;
     norder = nbase;
     memcpy(order, base, (size_t)norder * sizeof(int));
     if (!shuffle_on) return startpos;
@@ -805,8 +1087,10 @@ int engine_init(void) {
 
     ring_buf = calloc(1, RING_BYTES);
     if (!ring_buf) return -1;
-    order = malloc(sizeof(int) * (g_nsongs ? g_nsongs : 1));
-    base  = malloc(sizeof(int) * (g_nsongs ? g_nsongs : 1));
+    if (!ensure_queue_cap(g_nsongs ? g_nsongs : 1)) {
+        free(ring_buf); ring_buf = NULL;
+        return -1;
+    }
     memset(&audio_cfg, 0, sizeof(audio_cfg));
 
     pthread_mutex_lock(&dev_mu);
@@ -834,6 +1118,7 @@ void engine_shutdown(void) {
     free(ring_buf); ring_buf = NULL;
     free(order); order = NULL;
     free(base); base = NULL;
+    queue_cap = 0;
 }
 
 void engine_reconfigure_audio(const EngineAudioConfig *cfg, int force_pause) {
@@ -909,7 +1194,10 @@ void engine_get_vu(float *out_l, float *out_r) {
 
 void engine_start_queue_seek(const int *songs, int n, int startpos, double seek) {
     pthread_mutex_lock(&mu);
+    if ((!songs && g_nsongs <= 0) || (songs && n <= 0)) { pthread_mutex_unlock(&mu); return; }
     set_base(songs, n);
+    if (nbase <= 0) { pthread_mutex_unlock(&mu); return; }
+    if (startpos < 0 || startpos >= nbase) startpos = 0;
     int pos = order_build(startpos);
     play_locked(pos, seek, 0);
     pthread_mutex_unlock(&mu);
@@ -927,7 +1215,9 @@ void engine_set_modes(int shuffle, int repeat) {
 
 int engine_shuffle_queue(const int *songs, int n) {
     pthread_mutex_lock(&mu);
+    if ((!songs && g_nsongs <= 0) || (songs && n <= 0)) { pthread_mutex_unlock(&mu); return -1; }
     set_base(songs, n);
+    if (nbase <= 0) { pthread_mutex_unlock(&mu); return -1; }
     shuffle_on = 1;
     int pos = order_build(rand() % nbase);
     int song = order[pos];
@@ -935,6 +1225,40 @@ int engine_shuffle_queue(const int *songs, int n) {
     pthread_mutex_unlock(&mu);
     apply_pause();
     return song;
+}
+
+int engine_get_queue(int *out_songs, int max, int *out_cur_idx) {
+    pthread_mutex_lock(&mu);
+    int n = norder;
+    int cur_idx = -1;
+    if (n > 0) {
+        if (req_pending && req_pos >= 0 && req_pos < n) cur_idx = req_pos;
+        else if (cur_valid) cur_idx = find_pos(cur.song);
+        else if (dec_pos >= 0 && dec_pos < n) cur_idx = dec_pos;
+    }
+    int copy_n = (out_songs && max > 0) ? (n < max ? n : max) : 0;
+    if (copy_n > 0) memcpy(out_songs, order, (size_t)copy_n * sizeof(int));
+    if (out_cur_idx) *out_cur_idx = cur_idx;
+    pthread_mutex_unlock(&mu);
+    return n;
+}
+
+void engine_jump_queue(int order_idx) {
+    pthread_mutex_lock(&mu);
+    if (order_idx >= 0 && order_idx < norder) {
+        play_locked(order_idx, 0.0, 0);
+    }
+    pthread_mutex_unlock(&mu);
+    apply_pause();
+}
+
+int engine_get_target_song(void) {
+    pthread_mutex_lock(&mu);
+    int s = -1;
+    if (req_pending && req_pos >= 0 && req_pos < norder) s = order[req_pos];
+    else if (cur_valid) s = cur.song;
+    pthread_mutex_unlock(&mu);
+    return s;
 }
 
 void engine_set_pause(int p) {
@@ -984,6 +1308,27 @@ void engine_seek(double delta) {
     double t = el + delta;
     if (t < 0) t = 0;
     if (cur.dur > 0 && t > cur.dur - 1.0) { pthread_mutex_unlock(&mu); engine_next(); return; }
+
+    /* P3: 0ms instant in-buffer seek when target frame is inside current 8MB ring without crossing a Mark */
+    if (!audio_reopening && !req_pending && out_rate > 0) {
+        int64_t target_frame = cur.frame + (int64_t)llround((t - cur.offset) * (double)out_rate);
+        int64_t min_frame = cur.frame;
+        int64_t ring_floor = wr_pos - (int64_t)(ring_cap_frames - RING_HISTORY);
+        if (ring_floor > min_frame) min_frame = ring_floor;
+        if (min_frame < 0) min_frame = 0;
+        int64_t max_frame = (nmarks > 0) ? marks[0].frame : wr_pos;
+        if (target_frame >= min_frame && target_frame < max_frame) {
+            rd_pos = target_frame;
+            cb_rd = rd_pos;
+            cb_time_us = 0;
+            dbg_grace = 6;
+            ended = 0;
+            if ((wr_pos - rd_pos) < ring_wake_low) pthread_cond_signal(&cv_space);
+            pthread_mutex_unlock(&mu);
+            return;
+        }
+    }
+
     play_locked(find_pos(cur.song), t, 1);
     cur.offset = t;
     cur.frame = rd_pos;
@@ -993,18 +1338,18 @@ void engine_seek(double delta) {
 void engine_toggle_shuffle(void) {
     pthread_mutex_lock(&mu);
     shuffle_on = !shuffle_on;
-    if (norder) {
-        int ds = order[dec_pos];
+    if (norder > 0 && nbase > 0 && order && base) {
+        int anchor = cur_valid ? cur.song : ((dec_pos >= 0 && dec_pos < norder) ? order[dec_pos] : order[0]);
         norder = nbase;
         memcpy(order, base, (size_t)norder * sizeof(int));
         if (shuffle_on) {
             shuffle_order();
-            int j = find_pos(ds);
+            int j = find_pos(anchor);
             int t = order[0]; order[0] = order[j]; order[j] = t;
             dec_pos = 0;
         } else {
             dec_pos = 0;
-            for (int i = 0; i < nbase; i++) if (base[i] == ds) { dec_pos = i; break; }
+            for (int i = 0; i < nbase; i++) if (base[i] == anchor) { dec_pos = i; break; }
         }
     }
     pthread_mutex_unlock(&mu);
@@ -1035,6 +1380,10 @@ void engine_snapshot(Snap *s) {
 void engine_set_vis_sync(int ms) { vis_sync_ms = ms; }
 
 int engine_peek(int16_t *out, int frames) {
+    if (!out || frames <= 0) return 0;
+    if (frames > 1024) frames = 1024;
+    uint8_t raw[1024 * 8];
+
     pthread_mutex_lock(&mu);
     if (!ring_buf || audio_reopening) { pthread_mutex_unlock(&mu); return 0; }
     int rate = out_rate;
@@ -1053,27 +1402,37 @@ int engine_peek(int16_t *out, int frames) {
     if (pos < 0) pos = 0;
     int64_t avail = wr_pos - pos;
     int n = avail < frames ? (int)avail : frames;
-    if (n < 0) n = 0;
-
-    for (int i = 0; i < n; i++) {
-        int idx = (int)((pos + i) & (cap - 1));
-        const uint8_t *p = ring_buf + (size_t)idx * (size_t)bpf;
-        if (fmt == AUDIO_F32SYS) {
-            const float *f = (const float *)p;
-            float l = f[0] * 32767.f, r = f[1] * 32767.f;
-            out[i * 2]     = (int16_t)(l > 32767.f ? 32767 : l < -32768.f ? -32768 : l);
-            out[i * 2 + 1] = (int16_t)(r > 32767.f ? 32767 : r < -32768.f ? -32768 : r);
-        } else if (fmt == AUDIO_S32SYS) {
-            const int32_t *q = (const int32_t *)p;
-            out[i * 2]     = (int16_t)(q[0] >> 16);
-            out[i * 2 + 1] = (int16_t)(q[1] >> 16);
-        } else {
-            const int16_t *s = (const int16_t *)p;
-            out[i * 2]     = s[0];
-            out[i * 2 + 1] = s[1];
+    if (n > 0) {
+        int idx = (int)(pos & (cap - 1));
+        int first = cap - idx;
+        if (first > n) first = n;
+        uint8_t *dst = (fmt == AUDIO_S16SYS && bpf == 4) ? (uint8_t *)out : raw;
+        memcpy(dst, ring_buf + (size_t)idx * (size_t)bpf, (size_t)first * (size_t)bpf);
+        if (n > first) {
+            memcpy(dst + (size_t)first * (size_t)bpf, ring_buf, (size_t)(n - first) * (size_t)bpf);
         }
+    } else {
+        n = 0;
     }
     pthread_mutex_unlock(&mu);
+
+    if (n <= 0 || (fmt == AUDIO_S16SYS && bpf == 4)) return n;
+    if (fmt == AUDIO_F32SYS) {
+        const float *f = (const float *)raw;
+        for (int i = 0; i < n; i++) {
+            float l = f[i * 2] * 32767.f, r = f[i * 2 + 1] * 32767.f;
+            out[i * 2]     = (int16_t)(l > 32767.f ? 32767 : l < -32768.f ? -32768 : l);
+            out[i * 2 + 1] = (int16_t)(r > 32767.f ? 32767 : r < -32768.f ? -32768 : r);
+        }
+    } else if (fmt == AUDIO_S32SYS) {
+        const int32_t *q = (const int32_t *)raw;
+        for (int i = 0; i < n; i++) {
+            out[i * 2]     = (int16_t)(q[i * 2] >> 16);
+            out[i * 2 + 1] = (int16_t)(q[i * 2 + 1] >> 16);
+        }
+    } else {
+        memcpy(out, raw, (size_t)n * 4);
+    }
     return n;
 }
 
@@ -1101,9 +1460,7 @@ void engine_reset(void) {
 
 void engine_resize(void) {
     pthread_mutex_lock(&mu);
-    size_t n = (size_t)(g_nsongs ? g_nsongs : 1) * sizeof(int);
-    order = realloc(order, n);
-    base = realloc(base, n);
+    ensure_queue_cap(g_nsongs ? g_nsongs : 1);
     pthread_mutex_unlock(&mu);
 }
 

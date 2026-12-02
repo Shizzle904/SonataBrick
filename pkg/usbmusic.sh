@@ -1,4 +1,4 @@
-!/bin/sh
+#!/bin/sh
 # usbmusic.sh start|stop|status
 # Exposes ONLY /mnt/SDCARD/Music to a USB host over MTP, using the stock MtpDaemon.
 # The daemon's storage root is hard-coded to /mnt/UDISK, so a second copy is started in
@@ -18,10 +18,17 @@ restore_mode() {
 stop_usb() {
     killall MtpDaemon 2>/dev/null
     sleep 1
-    setsid $MTPD -D </dev/null >/dev/null 2>&1 &    # stock daemon back (background: it may not daemonize)
+    if command -v setsid >/dev/null 2>&1; then
+        setsid $MTPD -D </dev/null >/dev/null 2>&1 &    # stock daemon back (background: it may not daemonize)
+    else
+        ( trap '' HUP; $MTPD -D </dev/null >/dev/null 2>&1 & )
+    fi
     sleep 1
     /bin/setusbconfig adb
-    rm -f /tmp/stay_awake "$FLAG"
+    if [ ! -f /tmp/vibe_keep_awake ]; then
+        rm -f /tmp/stay_awake
+    fi
+    rm -f "$FLAG"
     restore_mode
 }
 

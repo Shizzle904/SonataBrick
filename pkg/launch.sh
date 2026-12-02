@@ -10,12 +10,14 @@ CTL=/tmp/vibe.ctl
 PIDF=/tmp/vibe.pid
 UIF=/tmp/vibe.ui
 
-if [ -f app.log ]; then
-    LOG_SZ=$(wc -c < app.log 2>/dev/null || echo 0)
-    if [ "$LOG_SZ" -gt 524288 ] 2>/dev/null; then
-        mv -f app.log app.log.old 2>/dev/null || : > app.log
+for LF in app.log audio.log dl.log; do
+    if [ -f "$LF" ]; then
+        LOG_SZ=$(wc -c < "$LF" 2>/dev/null || echo 0)
+        if [ "$LOG_SZ" -gt 524288 ] 2>/dev/null; then
+            mv -f "$LF" "${LF}.old" 2>/dev/null || : > "$LF"
+        fi
     fi
-fi
+done
 
 if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
     # Already playing in the background: bring its UI back.

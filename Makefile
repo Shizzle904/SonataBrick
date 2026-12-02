@@ -9,9 +9,9 @@ LIBS    = -lavformat -lavcodec -lswscale -lswresample -lavutil -lz \
           -lSDL2_ttf -lSDL2 -lm -lpthread
 
 SRCS = src/main.c src/engine.c src/library.c src/browse.c src/dl.c \
-       src/platform.c src/usbaudio_link.c src/cJSON.c
+       src/platform.c src/usbaudio_link.c src/lyrics.c src/cJSON.c
 HDRS = src/engine.h src/library.h src/browse.h src/dl.h \
-       src/platform.h src/usbaudio_link.h src/cJSON.h src/i18n.h
+       src/platform.h src/usbaudio_link.h src/lyrics.h src/cJSON.h src/i18n.h
 
 vibe: $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(SRCS) -o $@ $(LDFLAGS) $(LIBS)

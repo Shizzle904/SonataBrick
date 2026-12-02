@@ -65,3 +65,30 @@ void engine_set_modes(int shuffle, int repeat);
 void  engine_eq_set(int band, float db);      /* 10 bands (31 Hz .. 16 kHz), -12..+12 dB */
 float engine_eq_get(int band);
 void  engine_eq_reset(void);                  /* back to flat */
+void  engine_set_eq_bypass(int bypass);       /* U8: bypass built-in EQ when USB global EQ is active */
+int   engine_get_eq_bypass(void);
+int   engine_has_active_eq(void);
+
+/* U1: Sleep timer master gain fade-out & end-of-track / end-of-album stop */
+void  engine_set_master_gain(float gain);     /* 0.0 .. 1.0 */
+float engine_get_master_gain(void);
+void  engine_set_stop_after(int mode, const char *album_name); /* 0=off, 1=after track, 2=after album */
+int   engine_consume_sleep_stop(void);        /* returns 1 once when boundary sleep stop fired */
+
+/* U3: Queue inspection & direct jump */
+int   engine_get_queue(int *out_songs, int max, int *out_cur_idx);
+void  engine_jump_queue(int order_idx);
+
+/* U7: ReplayGain loudness normalization */
+typedef enum {
+    RG_OFF = 0,
+    RG_TRACK = 1,
+    RG_ALBUM = 2,
+    RG_COUNT = 3
+} ReplayGainMode;
+
+void           engine_set_replaygain_mode(ReplayGainMode mode);
+ReplayGainMode engine_get_replaygain_mode(void);
+
+/* U8: Exact target song index (even before decoder finishes opening next track) */
+int   engine_get_target_song(void);

@@ -61,7 +61,7 @@ if [ ! -f "$PREFIX/lib/libz.a" ]; then
 fi
 
 # ---- FFmpeg: minimal static decoders + cover art ----
-FFSTAMP="muxers-2"
+FFSTAMP="muxers-3"
 if [ ! -f "$PREFIX/lib/libavcodec.a" ] || [ "$(cat "$PREFIX/.ffstamp" 2>/dev/null)" != "$FFSTAMP" ]; then
   fetch ffmpeg-6.1.1.tar.gz https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n6.1.1.tar.gz \
         https://ffmpeg.org/releases/ffmpeg-6.1.1.tar.gz
@@ -72,7 +72,7 @@ if [ ! -f "$PREFIX/lib/libavcodec.a" ] || [ "$(cat "$PREFIX/.ffstamp" 2>/dev/nul
      --disable-avdevice --disable-avfilter --disable-network \
      --enable-static --disable-shared --enable-pic --enable-zlib \
      --enable-protocol=file \
-     --enable-demuxer=mp3,flac,ogg,mov,wav,image_jpeg_pipe,image_png_pipe,image_webp_pipe --enable-muxer=mp3,flac,ogg,opus,ipod,wav \
+     --enable-demuxer=mp3,flac,ogg,mov,wav,image_jpeg_pipe,image_png_pipe,image_webp_pipe,image_bmp_pipe --enable-muxer=mp3,flac,ogg,opus,ipod,wav \
      --enable-parser=mpegaudio,flac,vorbis,opus,aac,mjpeg,png,bmp \
      --enable-decoder=mp3float,mp3,flac,vorbis,opus,aac,alac,pcm_s16le,pcm_s24le,pcm_s32le,pcm_u8,pcm_f32le,pcm_f64le,pcm_s16be,pcm_s24be,mjpeg,png,bmp,webp,vp8 \
      --extra-cflags="-O2 -I$PREFIX/include" --extra-ldflags="-L$PREFIX/lib" \
@@ -102,6 +102,14 @@ echo "$NEEDED_INFO"
 echo "=== Max GLIBC symbol versions ==="
 GLIBC_INFO="$($READELF -V /tmp/vibe_usb 2>/dev/null | grep -Eo 'GLIBC_[0-9]+\.[0-9]+' | sort -u || true)"
 echo "$GLIBC_INFO"
+# tg5040-toolchain sysroot is GLIBC 2.28 (FFmpeg libavutil uses fcntl64@GLIBC_2.28);
+# Trimui Brick Stock OS ships GLIBC 2.33. Reject anything > GLIBC_2.28 to guard against host toolchain leakage.
+BAD_GLIBC="$(printf '%s\n' "$GLIBC_INFO" | awk -F'[_.]' 'NF>=3 && ($2 > 2 || ($2 == 2 && $3 > 28)) { print }')"
+if [ -n "$BAD_GLIBC" ]; then
+  echo "ERROR: Binary requires GLIBC > 2.28 (incompatible with Trimui Brick tg5040 toolchain / Stock OS):"
+  echo "$BAD_GLIBC"
+  exit 1
+fi
 
 # ---- package ----
 OUT=/work/dist/SonataBrick

@@ -37,11 +37,12 @@ typedef enum {
 } UsbDimEqMode;
 
 typedef struct {
-    int  enabled;          /* usb_link_enabled (default 1) */
-    int  hi_res_32bit;     /* usb_hi_res_32bit (default 1) */
-    int  native_rate;      /* usb_native_rate (default 1) */
-    int  hotplug_mode;     /* UsbHotplugMode (default 2) */
-    int  dim_eq_preset;    /* UsbDimEqMode (default 0) */
+    int  enabled;                /* usb_link_enabled (default 1) */
+    int  hi_res_32bit;           /* usb_hi_res_32bit (default 1) */
+    int  native_rate;            /* usb_native_rate (default 1) */
+    int  hotplug_mode;           /* UsbHotplugMode (default 2) */
+    int  dim_eq_preset;          /* UsbDimEqMode (default 0) */
+    int  auto_bypass_builtin_eq; /* U8: bypass built-in EQ when USB global EQ is active (default 1) */
 } UsbLinkConfig;
 
 typedef struct {
@@ -78,6 +79,9 @@ void        usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
 int         usbaudio_link_app_installed(void);
 int         usbaudio_link_daemon_alive(void);
 int         usbaudio_link_launch_daemon(void);
+/* U5: Non-blocking async daemon launch (status: 0 idle, 1 launching, 2 ok, 3 failed) */
+int         usbaudio_link_launch_daemon_async(void);
+int         usbaudio_link_launch_status(int consume_done);
 
 typedef struct {
     int  altset_id;

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "browse.h"
 #include "library.h"
+#include "i18n.h"
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -8,25 +9,44 @@
 #include <ctype.h>
 
 int *g_sorted;
+static int *g_by_path;
 Album *g_albums;   int g_nalbums;
 Artist *g_artists; int g_nartists;
+static BrowseSortMode g_sort_mode = SORT_NAME;
 
-typedef struct { int idx; char key[160]; } K;
+typedef struct { int idx; char album[128]; char group[256]; } K;
 static int cmpk(const void *a, const void *b) {
     const K *x = a, *y = b;
-    int c = strcasecmp(x->key, y->key);
+    int c = strcasecmp(x->album, y->album);
+    if (c) return c;
+    c = strcasecmp(x->group, y->group);
     return c ? c : x->idx - y->idx;
+}
+
+static void album_group_key(const Song *s, char *out, size_t n) {
+    if (s->albumartist[0]) {
+        snprintf(out, n, "AA:%s", s->albumartist);
+        return;
+    }
+    const char *sl = strrchr(s->path, '/');
+    if (sl && sl > s->path) {
+        size_t len = (size_t)(sl - s->path);
+        if (len >= n - 4) len = n - 5;
+        snprintf(out, n, "DIR:%.*s", (int)len, s->path);
+        return;
+    }
+    snprintf(out, n, "DIR:");
 }
 
 /* Album tag, or the song's parent folder name when untagged. */
 static void album_name(const Song *s, char *out, size_t n) {
     if (s->album[0]) { snprintf(out, n, "%s", s->album); return; }
     const char *e = strrchr(s->path, '/');
-    if (!e) { snprintf(out, n, "Unknown album"); return; }
+    if (!e) { snprintf(out, n, "%s", TR("未知专辑", "Unknown album")); return; }
     const char *q = e;
     while (q > s->path && q[-1] != '/') q--;
     snprintf(out, n, "%.*s", (int)(e - q), q);
-    if (!out[0]) snprintf(out, n, "Unknown album");
+    if (!out[0]) snprintf(out, n, "%s", TR("未知专辑", "Unknown album"));
 }
 
 static int cmp_title(const void *a, const void *b) {
@@ -35,10 +55,42 @@ static int cmp_title(const void *a, const void *b) {
     return r ? r : x - y;
 }
 
+static int cmp_song_artist(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    int r = strcasecmp(g_songs[x].artist, g_songs[y].artist);
+    if (r) return r;
+    r = strcasecmp(g_songs[x].title, g_songs[y].title);
+    return r ? r : x - y;
+}
+
+static int cmp_song_path(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return x - y; /* g_songs is already sorted in natural path order */
+}
+
+static int cmp_album_sort(const void *a, const void *b) {
+    const Album *x = (const Album *)a, *y = (const Album *)b;
+    if (g_sort_mode == SORT_ARTIST) {
+        int r = strcasecmp(x->artist, y->artist);
+        if (r) return r;
+    } else if (g_sort_mode == SORT_PATH_OR_N) {
+        if (x->n != y->n) return (y->n > x->n) - (y->n < x->n);
+    }
+    int r = strcasecmp(x->name, y->name);
+    return r ? r : strcasecmp(x->artist, y->artist);
+}
+static int cmp_by_path(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return strcmp(g_songs[x].path, g_songs[y].path);
+}
+static int cmp_path_key(const void *key, const void *elem) {
+    return strcmp((const char *)key, g_songs[*(const int *)elem].path);
+}
+
 /* ---------------- artist credits ---------------- */
 typedef struct { char key[160]; char disp[128]; int album; } Pair;
 static Pair *pairs; static int npairs, cappairs;
-static char (*known)[160]; static int nknown;
+static char (*known)[160]; static int nknown, capknown;
 
 static int cmp_str160(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
 static int cmp_pair(const void *a, const void *b) {
@@ -127,14 +179,20 @@ static void collect_known(const char *s) {
     if (!s[0] || split_at(s, ALLSEP, tmp, 2) != 1) return;           /* only credits with no separator at all */
     char key[160]; norm_key(s, key, sizeof key);
     if (!key[0]) return;
-    known = realloc(known, (size_t)(nknown + 1) * 160);
+    if (nknown == capknown) {
+        int nc = capknown ? capknown * 2 : 256;
+        char (*nk)[160] = realloc(known, (size_t)nc * 160);
+        if (!nk) return;
+        known = nk;
+        capknown = nc;
+    }
     snprintf(known[nknown++], 160, "%s", key);
 }
 
 static void build_artists(void) {
-    npairs = 0; nknown = 0;
+    npairs = 0; nknown = 0; capknown = 0;
     for (int i = 0; i < g_nsongs; i++) { collect_known(g_songs[i].artist); collect_known(g_songs[i].albumartist); }
-    qsort(known, (size_t)nknown, 160, cmp_str160);
+    if (nknown > 1) qsort(known, (size_t)nknown, 160, cmp_str160);
     for (int a = 0; a < g_nalbums; a++) {
         char names[16][128]; int nn;
         nn = credit_names(g_albums[a].artist, names, 16);
@@ -163,26 +221,39 @@ static void build_artists(void) {
     }
     qsort(g_artists, (size_t)g_nartists, sizeof(Artist), cmp_artist);
     free(pairs); pairs = NULL; npairs = cappairs = 0;
-    free(known); known = NULL; nknown = 0;
+    free(known); known = NULL; nknown = capknown = 0;
+}
+
+int browse_find_song_by_path(const char *path) {
+    if (!path || !path[0] || !g_by_path || g_nsongs <= 0) return -1;
+    const int *hit = bsearch(path, g_by_path, (size_t)g_nsongs, sizeof(int), cmp_path_key);
+    return hit ? *hit : -1;
 }
 
 void browse_build(void) {
     g_sorted = malloc((g_nsongs ? g_nsongs : 1) * sizeof(int));
-    for (int i = 0; i < g_nsongs; i++) g_sorted[i] = i;
-    qsort(g_sorted, g_nsongs, sizeof(int), cmp_title);
+    g_by_path = malloc((g_nsongs ? g_nsongs : 1) * sizeof(int));
+    for (int i = 0; i < g_nsongs; i++) { g_sorted[i] = i; if (g_by_path) g_by_path[i] = i; }
+    if (g_nsongs > 1) {
+        qsort(g_sorted, (size_t)g_nsongs, sizeof(int), cmp_title);
+        if (g_by_path) qsort(g_by_path, (size_t)g_nsongs, sizeof(int), cmp_by_path);
+    }
 
     int n = g_nsongs;
     K *k = malloc((n ? n : 1) * sizeof(K));
-    char tmp[128];
-    for (int i = 0; i < n; i++) { k[i].idx = i; album_name(&g_songs[i], tmp, sizeof tmp); snprintf(k[i].key, sizeof k[i].key, "%s", tmp); }
+    for (int i = 0; i < n; i++) {
+        k[i].idx = i;
+        album_name(&g_songs[i], k[i].album, sizeof k[i].album);
+        album_group_key(&g_songs[i], k[i].group, sizeof k[i].group);
+    }
     qsort(k, n, sizeof(K), cmpk);
 
     g_albums = calloc(n ? n : 1, sizeof(Album));
     for (int i = 0; i < n;) {
         int j = i;
-        while (j < n && !strcasecmp(k[j].key, k[i].key)) j++;
+        while (j < n && !strcasecmp(k[j].album, k[i].album) && !strcasecmp(k[j].group, k[i].group)) j++;
         Album *a = &g_albums[g_nalbums++];
-        snprintf(a->name, sizeof a->name, "%s", k[i].key);
+        snprintf(a->name, sizeof a->name, "%s", k[i].album);
         a->n = j - i; a->songs = malloc((size_t)a->n * sizeof(int));
         for (int t = 0; t < a->n; t++) a->songs[t] = k[i + t].idx;
         const Song *s0 = &g_songs[a->songs[0]];
@@ -190,9 +261,9 @@ void browse_build(void) {
         else {
             int various = 0;
             for (int t = 1; t < a->n; t++) if (strcasecmp(g_songs[a->songs[t]].artist, s0->artist)) { various = 1; break; }
-            snprintf(a->artist, sizeof a->artist, "%s", various ? "Various artists" : s0->artist);
+            snprintf(a->artist, sizeof a->artist, "%s", various ? TR("群星合辑", "Various artists") : s0->artist);
         }
-        if (!a->artist[0]) snprintf(a->artist, sizeof a->artist, "Unknown artist");
+        if (!a->artist[0]) snprintf(a->artist, sizeof a->artist, "%s", TR("未知艺人", "Unknown artist"));
         i = j;
     }
     free(k);
@@ -200,12 +271,175 @@ void browse_build(void) {
     /* artists: every name credited on an album's songs gets the album. A credit such as "A x B" or "A feat. B"
        is split into its names, and names that differ only in word order ("Kiara Takanashi" / "Takanashi Kiara")
        are one artist. */
+    if (g_sort_mode != SORT_NAME) {
+        qsort(g_albums, (size_t)g_nalbums, sizeof(Album), cmp_album_sort);
+        if (g_sort_mode == SORT_ARTIST) qsort(g_sorted, (size_t)g_nsongs, sizeof(int), cmp_song_artist);
+        else if (g_sort_mode == SORT_PATH_OR_N) qsort(g_sorted, (size_t)g_nsongs, sizeof(int), cmp_song_path);
+    }
     build_artists();
+}
+
+void browse_set_sort(BrowseSortMode mode) {
+    if ((int)mode < 0 || mode >= SORT_MODE_COUNT) mode = SORT_NAME;
+    g_sort_mode = mode;
+}
+
+BrowseSortMode browse_get_sort(void) { return g_sort_mode; }
+
+const char *browse_sort_label(BrowseSortMode mode) {
+    switch (mode) {
+    case SORT_ARTIST:    return TR("按艺人", "Artist");
+    case SORT_PATH_OR_N: return TR("按曲数 / 路径", "Tracks / Path");
+    default:             return TR("按名称", "Name");
+    }
+}
+
+void browse_apply_sort(void) {
+    if (g_nsongs > 0 && g_sorted) {
+        if (g_sort_mode == SORT_ARTIST) qsort(g_sorted, (size_t)g_nsongs, sizeof(int), cmp_song_artist);
+        else if (g_sort_mode == SORT_PATH_OR_N) qsort(g_sorted, (size_t)g_nsongs, sizeof(int), cmp_song_path);
+        else qsort(g_sorted, (size_t)g_nsongs, sizeof(int), cmp_title);
+    }
+    if (g_nalbums > 0 && g_albums) {
+        qsort(g_albums, (size_t)g_nalbums, sizeof(Album), cmp_album_sort);
+        /* Rebuild artist->album indices after albums array reordered */
+        for (int i = 0; i < g_nartists; i++) free(g_artists[i].albums);
+        free(g_artists);
+        g_artists = NULL;
+        g_nartists = 0;
+        build_artists();
+    }
+}
+
+static int cmp_folder_entry(const void *a, const void *b) {
+    const FolderEntry *x = (const FolderEntry *)a;
+    const FolderEntry *y = (const FolderEntry *)b;
+    if (x->is_dir != y->is_dir) return y->is_dir - x->is_dir; /* dirs first */
+    return strcasecmp(x->name, y->name);
+}
+
+static size_t build_dir_prefix(const char *music_root, const char *rel_dir, char *out, size_t out_sz) {
+    char root[512];
+    snprintf(root, sizeof(root), "%s", music_root ? music_root : "");
+    size_t rlen = strlen(root);
+    while (rlen > 1 && root[rlen - 1] == '/') root[--rlen] = '\0';
+    if (rel_dir && rel_dir[0]) {
+        snprintf(out, out_sz, "%s/%s/", root, rel_dir);
+    } else {
+        snprintf(out, out_sz, "%s/", root);
+    }
+    return strlen(out);
+}
+
+int browse_list_dir(const char *music_root, const char *rel_dir, FolderEntry **out_entries) {
+    *out_entries = NULL;
+    if (g_nsongs <= 0) return 0;
+
+    char prefix[600];
+    size_t plen = build_dir_prefix(music_root, rel_dir, prefix, sizeof(prefix));
+
+    FolderEntry *arr = NULL;
+    int n = 0, cap = 0;
+
+    for (int i = 0; i < g_nsongs; i++) {
+        const char *p = g_songs[i].path;
+        if (strncmp(p, prefix, plen) != 0) continue;
+        const char *rest = p + plen;
+        const char *sl = strchr(rest, '/');
+        if (sl) {
+            /* Subdirectory */
+            size_t dlen = (size_t)(sl - rest);
+            if (dlen == 0) continue;
+            char dname[160];
+            if (dlen >= sizeof(dname)) dlen = sizeof(dname) - 1;
+            memcpy(dname, rest, dlen);
+            dname[dlen] = '\0';
+
+            int found = -1;
+            for (int k = 0; k < n; k++) {
+                if (arr[k].is_dir && strcmp(arr[k].name, dname) == 0) {
+                    found = k;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                arr[found].song_count++;
+            } else {
+                if (n == cap) {
+                    int ncap = cap ? cap * 2 : 32;
+                    FolderEntry *na = realloc(arr, (size_t)ncap * sizeof(FolderEntry));
+                    if (!na) break;
+                    arr = na;
+                    cap = ncap;
+                }
+                FolderEntry *e = &arr[n++];
+                memset(e, 0, sizeof(*e));
+                e->is_dir = 1;
+                snprintf(e->name, sizeof(e->name), "%s", dname);
+                if (rel_dir && rel_dir[0]) snprintf(e->rel_path, sizeof(e->rel_path), "%s/%s", rel_dir, dname);
+                else snprintf(e->rel_path, sizeof(e->rel_path), "%s", dname);
+                e->song_idx = i;
+                e->song_count = 1;
+            }
+        } else {
+            /* Direct audio file in this directory */
+            if (n == cap) {
+                int ncap = cap ? cap * 2 : 32;
+                FolderEntry *na = realloc(arr, (size_t)ncap * sizeof(FolderEntry));
+                if (!na) break;
+                arr = na;
+                cap = ncap;
+            }
+            FolderEntry *e = &arr[n++];
+            memset(e, 0, sizeof(*e));
+            e->is_dir = 0;
+            snprintf(e->name, sizeof(e->name), "%s", g_songs[i].title[0] ? g_songs[i].title : rest);
+            e->song_idx = i;
+            e->song_count = 1;
+        }
+    }
+
+    if (n > 1) qsort(arr, (size_t)n, sizeof(FolderEntry), cmp_folder_entry);
+    *out_entries = arr;
+    return n;
+}
+
+int browse_collect_dir_songs(const char *music_root, const char *rel_dir, int **out_songs) {
+    *out_songs = NULL;
+    if (g_nsongs <= 0) return 0;
+    char prefix[600];
+    size_t plen = build_dir_prefix(music_root, rel_dir, prefix, sizeof(prefix));
+    int *arr = NULL, n = 0, cap = 0;
+    for (int i = 0; i < g_nsongs; i++) {
+        if (strncmp(g_songs[i].path, prefix, plen) == 0) {
+            if (n == cap) {
+                int ncap = cap ? cap * 2 : 64;
+                int *na = realloc(arr, (size_t)ncap * sizeof(int));
+                if (!na) break;
+                arr = na;
+                cap = ncap;
+            }
+            arr[n++] = i;
+        }
+    }
+    *out_songs = arr;
+    return n;
+}
+
+char browse_letter_bucket(const char *s) {
+    if (!s || !s[0]) return '#';
+    while (*s == ' ' || *s == '\t' || *s == '[' || *s == '(' || *s == '"') s++;
+    unsigned char c = (unsigned char)*s;
+    if (c == 0) return '#';
+    if (c >= 'a' && c <= 'z') return (char)(c - 'a' + 'A');
+    if (c >= 'A' && c <= 'Z') return (char)c;
+    if (c >= 0x80) return '*'; /* CJK / non-ASCII bucket */
+    return '#';
 }
 
 void browse_free(void) {
     for (int i = 0; i < g_nalbums; i++) free(g_albums[i].songs);
     for (int i = 0; i < g_nartists; i++) free(g_artists[i].albums);
-    free(g_albums); free(g_artists); free(g_sorted);
-    g_albums = NULL; g_artists = NULL; g_sorted = NULL; g_nalbums = g_nartists = 0;
+    free(g_albums); free(g_artists); free(g_sorted); free(g_by_path);
+    g_albums = NULL; g_artists = NULL; g_sorted = NULL; g_by_path = NULL; g_nalbums = g_nartists = 0;
 }

@@ -30,3 +30,5 @@ typedef struct { char title[256], artist[256], album[256], albumartist[256], tra
 int tags_read(const char *path, Tags *t);                                    /* 0 on success */
 /* Rewrites the file with new tags (audio is copied, not re-encoded). Returns 0 on success, else fills err. */
 int tags_write(const char *path, const Tags *t, char *err, size_t errn);
+/* U5: Updates the tab-separated library metadata cache after tag edit (atomic write). */
+int lib_cache_update_song(const char *cache_file, int song_idx);
