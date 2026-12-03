@@ -19,10 +19,11 @@ restore_mode() {
 stop_usb() {
     killall MtpDaemon 2>/dev/null
     sleep 1
+    # Run stock MtpDaemon from / so it never holds /mnt/SDCARD open as cwd.
     if command -v setsid >/dev/null 2>&1; then
-        setsid $MTPD -D </dev/null >/dev/null 2>&1 &    # stock daemon back (background: it may not daemonize)
+        ( cd / && setsid $MTPD -D </dev/null >/dev/null 2>&1 & )
     else
-        ( trap '' HUP; $MTPD -D </dev/null >/dev/null 2>&1 & )
+        ( cd / && trap '' HUP; $MTPD -D </dev/null >/dev/null 2>&1 & )
     fi
     sleep 1
     /bin/setusbconfig adb
