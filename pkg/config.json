@@ -3,5 +3,5 @@
   "icon": "icon.png",
   "iconsel": "icon.png",
   "launch": "launch.sh",
-  "description": "SonataBrick v1.1.1 - TrimUI Brick Hi-Res music player with UsbAudio passthrough, lyrics, LED VU & Chinese UI"
+  "description": "SonataBrick v1.1.2 - TrimUI Brick Hi-Res music player with UsbAudio passthrough, USB MTP, lyrics, LED VU & Chinese UI"
 }

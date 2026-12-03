@@ -1,5 +1,15 @@
 # 更新日志 (Changelog)
 
+## v1.1.2 (2026-12-03)
+
+### 修复与优化
+- **完善 USB 传歌模式（MTP）对 Windows PC 的原生即插即用支持**：
+  - `pkg/usbmusic.sh` 切换为纯 MTP Gadget 配置（`/bin/setusbconfig mtp`），并写入接口级 MS OS 描述符（`functions/mtp.gs0/os_desc/interface.MTP/compatible_id = "MTP"`）及刷新 `bcdDevice`，彻底解决 Windows 端无法枚举 WPD 设备的问题，实现 **Windows / Linux 双平台** 稳定识别与免卸载直传 `/mnt/SDCARD/Music`。
+- **退出 USB MTP 模式后不再占用 SD 卡挂载点**：
+  - `pkg/usbmusic.sh` 的 `stop_usb()` 在拉起系统默认 `MtpDaemon` 前切换工作目录至 `/`，避免退出后仍持有 `/mnt/SDCARD` 引用。
+
+---
+
 ## v1.1.1 (2026-12-03)
 
 ### 修复与优化
@@ -32,8 +42,8 @@
 - **图形、曲库与续航优化**：升级 512 槽 Hash LRU 文本缓存与 $O(\log L)$ 二分截断；封面圆角/模糊/取色全部下沉后台线程并限流 4 张/帧上传 + 40MB 压缩磁盘缩略图缓存 + $O(150)$ 紧凑 LRU；虚拟文件夹查询改用 `g_by_path` 二分（$O(N \times D) \to O(\log N + K)$）；红心查询 $O(1)$ 位图化；走马灯停顿期零 30fps 空转；Wi-Fi 图标与底栏胶囊缓存；`frame_hex` 25Hz 持久化 fd；`Makefile` 升级为并行增量编译 + `--gc-sections` 裁剪。
 - **并发安全与遗留清理**：修复 `START` 键冲突、空队列除零、`SCHED_FIFO` 线程局部存储、息屏 USB DAC 拔出 1.5s 快检、原子写盘 + `fsync`、ARM64 原子内存序、预览主题息屏回滚与多处边界越界；清理损坏的旧脚本、失实测试入口与零调用死代码。
 
-### ⚠️ 已知问题 (Known Issues)
-- **USB 传歌模式（MTP）暂时无法使用**：`MENU → 硬件与电源 → USB 传歌模式`（`usbmusic.sh`）在当前 TrimUI Brick Stock OS 环境下暂时不可用，已标记为已知问题待后续排查修复。传输音乐请暂用读卡器、无线 SSH 或系统自带 USB 存储功能。
+### ✅ 历史已知问题（已修复）
+- ~~**USB 传歌模式（MTP）暂时无法使用**~~：**已于 `v1.1.1`–`v1.1.2` 彻底修复**，现已完整支持 Windows 与 Linux PC 通过 MTP 直连传输 `/mnt/SDCARD/Music`（无需卸载 SD 卡，不与后台服务冲突）。
 
 ---
 
