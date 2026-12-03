@@ -1,5 +1,17 @@
 # 更新日志 (Changelog)
 
+## v1.1.1 (2026-12-03)
+
+### 修复与优化
+- **彻底修复 TrimUI Brick Stock OS 下 USB 传歌模式（MTP）无法启动的问题**：
+  - 实机定位根因为官方 Stock OS 精简版 BusyBox 缺少 `unshare` 命令；
+  - 在 `vibe` 中新增原生 Linux `unshare(CLONE_NEWNS)` + `mount(MS_BIND)` 内核系统调用入口（`./vibe --mtp-ns <music_dir>`），并更新 `usbmusic.sh` 优先调用，无需依赖外部 `unshare` 二进制即可在隔离挂载命名空间中拉起 `MtpDaemon` 且零泄漏 `/mnt/UDISK`。
+- **设置菜单 MTP 开启态醒目高亮与文字提醒**：
+  - 开启 USB 传歌模式后，硬件设置子菜单中 `USB 传歌 (MTP)` 卡片自动亮起绿色高亮底色/描边与 `● USB 传歌 (MTP): 已开启 · 连接电脑 (A关闭)` 提示；
+  - 主菜单右列「硬件与电源」入口自动附带 `[● MTP 已开]` 标识，主菜单底部同步展示绿色运行状态横幅提醒。
+
+---
+
 ## v1.1.0 (2026-12-03)
 
 面向 TrimUI Brick (`TG3040`) 的大型架构重构、性能跃升与听歌体验全面升级版本：

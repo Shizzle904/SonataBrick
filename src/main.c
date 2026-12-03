@@ -2,10 +2,12 @@
 #include "app_state.h"
 
 #include <math.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -117,6 +119,25 @@ void cleanup(void) {
 
 /* ============================ Main Entrypoint ============================ */
 int main(int argc, char **argv) {
+    /* Helper for usbmusic.sh on Stock OS BusyBox (which lacks the 'unshare' binary):
+       creates a private mount namespace, bind-mounts Music onto /mnt/UDISK, and execs MtpDaemon. */
+    if (argc >= 3 && !strcmp(argv[1], "--mtp-ns")) {
+        if (unshare(CLONE_NEWNS) != 0) {
+            perror("unshare(CLONE_NEWNS)");
+            return 1;
+        }
+        if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+            perror("mount(MS_PRIVATE)");
+            return 1;
+        }
+        if (mount(argv[2], "/mnt/UDISK", NULL, MS_BIND, NULL) != 0) {
+            perror("mount(MS_BIND)");
+            return 1;
+        }
+        execl("/usr/sbin/MtpDaemon", "MtpDaemon", "-D", (char *)NULL);
+        perror("execl(MtpDaemon)");
+        return 127;
+    }
     (void)argc; (void)argv;
     signal(SIGTERM, on_sig); signal(SIGINT, on_sig); signal(SIGPIPE, SIG_IGN);
     signal(SIGSEGV, on_crash_sig); signal(SIGABRT, on_crash_sig);

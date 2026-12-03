@@ -174,10 +174,17 @@ static void menu_format_item(int id, char *label, size_t n, int *accent_out, int
         break;
     }
     case M_USB_MTP:
-        snprintf(label, n, "%s",
-                 usb_on ? TR("USB 传歌 (MTP): 开 (A关闭)", "USB MTP: ON (A Stop)")
-                        : TR("USB 传歌模式 (MTP)", "USB Transfer (MTP)"));
-        accent = usb_on;
+        if (g_usb_toggling) {
+            snprintf(label, n, "%s", TR("USB 传歌 (MTP): 正在切换...", "USB MTP: Switching..."));
+            accent = 1;
+        } else if (usb_on) {
+            snprintf(label, n, "%s", TR("\xE2\x97\x8F USB 传歌 (MTP): 已开启 · 连接电脑 (A关闭)",
+                                        "\xE2\x97\x8F USB MTP: ON · Connect PC (A Stop)"));
+            accent = 1;
+        } else {
+            snprintf(label, n, "%s", TR("USB 传歌模式 (MTP): 关闭 (A开启)", "USB Transfer (MTP): Off (A Start)"));
+            accent = 0;
+        }
         break;
     case M_LANG:
         snprintf(label, n, TR("界面语言: %s", "Language: %s"),
@@ -231,8 +238,12 @@ static void menu_format_item(int id, char *label, size_t n, int *accent_out, int
         break;
     }
     case M_SUB_HW: {
-        int hw_on = platform_is_dim_mode() || usb_on || platform_eco_get_mode() != ECO_MODE_OFF;
-        snprintf(label, n, "%s", TR("硬件与电源设置  \xE2\x80\xBA", "Hardware & Power  \xE2\x80\xBA"));
+        int hw_on = platform_is_dim_mode() || usb_on || g_usb_toggling || platform_eco_get_mode() != ECO_MODE_OFF;
+        if (usb_on) {
+            snprintf(label, n, "%s", TR("硬件与电源 [\xE2\x97\x8F MTP 已开]  \xE2\x80\xBA", "Hardware & Power [\xE2\x97\x8F MTP ON]  \xE2\x80\xBA"));
+        } else {
+            snprintf(label, n, "%s", TR("硬件与电源设置  \xE2\x80\xBA", "Hardware & Power  \xE2\x80\xBA"));
+        }
         accent = hw_on;
         break;
     }
@@ -464,8 +475,14 @@ void draw_menu(void) {
             int accent = 0, danger = 0;
             char label[112];
             menu_format_item(id, label, sizeof(label), &accent, &danger, &ust);
-            int bg_r = sel ? sr_ : cr, bg_g = sel ? sg_ : cg, bg_b = sel ? sb_ : cb;
-            draw_card_box(cx, iy, card_w, card_h, S(10), sel, bg_r, bg_g, bg_b, bd_r, bd_g, bd_b);
+            int mtp_active = (id == M_USB_MTP && (usb_on || g_usb_toggling));
+            int bg_r = mtp_active ? (sel ? 34 : 24) : (sel ? sr_ : cr);
+            int bg_g = mtp_active ? (sel ? 86 : 62) : (sel ? sg_ : cg);
+            int bg_b = mtp_active ? (sel ? 66 : 48) : (sel ? sb_ : cb);
+            int c_bd_r = mtp_active ? ACCENT.r : bd_r;
+            int c_bd_g = mtp_active ? ACCENT.g : bd_g;
+            int c_bd_b = mtp_active ? ACCENT.b : bd_b;
+            draw_card_box(cx, iy, card_w, card_h, S(10), sel || mtp_active, bg_r, bg_g, bg_b, c_bd_r, c_bd_g, c_bd_b);
             SDL_Color tc = sel ? WHITE : (accent ? ACCENT : GRAY);
             draw_text(F_S, label, cx + card_w / 2, iy + (card_h - fh_s) / 2, card_w - S(56), 1, tc);
             if (sel && menu_item_is_adjustable(id)) {
@@ -484,7 +501,7 @@ void draw_menu(void) {
     int mw = S(920);
     int rowp = (max_rows > 7) ? S(50) : S(56);
     int card_h = (max_rows > 7) ? S(44) : S(48);
-    int extra = usb_dirty ? S(26) : 0;
+    int extra = (usb_dirty || usb_on) ? S(26) : 0;
     int mh = S(146) + max_rows * rowp + extra;
     int mx = (W - mw) / 2, my = (H - mh) / 2;
 
@@ -524,7 +541,11 @@ void draw_menu(void) {
         }
     }
 
-    if (usb_dirty) {
+    if (usb_on) {
+        draw_text(F_S, TR("\xE2\x97\x8F USB 传歌模式 (MTP) 已开启：连接电脑即可向 /Music 传歌",
+                          "\xE2\x97\x8F USB MTP Active: Connect PC to transfer music to /Music"),
+                  W / 2, my + mh - S(62), mw - S(48), 1, ACCENT);
+    } else if (usb_dirty) {
         draw_text(F_S, TR("检测到新音乐文件，请执行「重新扫描曲库」", "New files detected — run Rescan Library"),
                   W / 2, my + mh - S(62), mw - S(48), 1, ACCENT);
     }

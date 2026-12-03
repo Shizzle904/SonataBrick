@@ -3,6 +3,7 @@
 # Exposes ONLY /mnt/SDCARD/Music to a USB host over MTP, using the stock MtpDaemon.
 # The daemon's storage root is hard-coded to /mnt/UDISK, so a second copy is started in
 # a private mount namespace where /mnt/UDISK is a bind mount of the Music folder.
+APPDIR="$(cd "$(dirname "$0")" && pwd)"
 MUSIC=/mnt/SDCARD/Music
 FLAG=/tmp/vibe.usb
 BUSY=/tmp/vibe.usbbusy      # app creates it; we remove it when finished
@@ -56,7 +57,13 @@ start_usb() {
     killall MtpDaemon 2>/dev/null
     sleep 1
     echo "starting namespaced MtpDaemon"
-    unshare -m sh -c "mount --make-rprivate / 2>/dev/null; mount --bind \"$MUSIC\" /mnt/UDISK && exec $MTPD -D" </dev/null >/dev/null 2>&1 &
+    if [ -x "$APPDIR/vibe" ]; then
+        ( trap '' HUP; LD_LIBRARY_PATH="/usr/trimui/lib:$APPDIR/lib:$LD_LIBRARY_PATH" "$APPDIR/vibe" --mtp-ns "$MUSIC" </dev/null >/dev/null 2>&1 & )
+    elif command -v unshare >/dev/null 2>&1; then
+        unshare -m sh -c "mount --make-rprivate / 2>/dev/null; mount --bind \"$MUSIC\" /mnt/UDISK && exec $MTPD -D" </dev/null >/dev/null 2>&1 &
+    else
+        echo "neither vibe --mtp-ns nor unshare available"; stop_usb; return 1
+    fi
     sleep 2
     if ! pidof MtpDaemon >/dev/null; then
         echo "MtpDaemon did not start"; stop_usb; return 1
