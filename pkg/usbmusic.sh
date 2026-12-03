@@ -33,17 +33,22 @@ stop_usb() {
     restore_mode
 }
 
-# Windows needs the MS OS descriptor ("MSFT100" + vendor code + os_desc linked to the config) to
-# recognise the MTP interface; Linux and Android don't. The gadget has to be unbound to change it.
+# Windows needs BOTH the device-level MS OS descriptor ("MSFT100" + vendor code + os_desc/c.1)
+# AND the interface-level compatible_id ("MTP") on functions/mtp.gs0/os_desc/interface.MTP,
+# plus a fresh bcdDevice so Windows re-queries usbflags instead of using a stale cached error.
 fix_windows() {
     G=/sys/kernel/config/usb_gadget/g1
     UDC=`cat $G/UDC 2>/dev/null`
     [ -n "$UDC" ] || UDC=`ls /sys/class/udc | head -n1`
     echo "" > $G/UDC 2>/dev/null
     sleep 1
-    echo 1 > $G/os_desc/use
-    echo 0xcd > $G/os_desc/b_vendor_code
-    echo MSFT100 > $G/os_desc/qw_sign
+    echo 1 > $G/os_desc/use 2>/dev/null
+    echo 0xcd > $G/os_desc/b_vendor_code 2>/dev/null
+    echo MSFT100 > $G/os_desc/qw_sign 2>/dev/null
+    if [ -d "$G/functions/mtp.gs0/os_desc/interface.MTP" ]; then
+        printf "MTP" > "$G/functions/mtp.gs0/os_desc/interface.MTP/compatible_id" 2>/dev/null
+    fi
+    echo 0x0402 > $G/bcdDevice 2>/dev/null
     [ -e $G/os_desc/c.1 ] || ln -s $G/configs/c.1 $G/os_desc/c.1
     echo "$UDC" > $G/UDC
     sleep 1
@@ -74,7 +79,7 @@ start_usb() {
         umount /mnt/UDISK 2>/dev/null
         stop_usb; return 1
     fi
-    /bin/setusbconfig mtp,adb
+    /bin/setusbconfig mtp
     fix_windows
     touch "$FLAG"
     echo "USB Music mode on"
