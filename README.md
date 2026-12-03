@@ -96,9 +96,15 @@
 
 ---
 
+## ⚠️ 已知问题 (Known Issues)
+
+- **USB 传歌模式（MTP）暂时无法使用**：菜单中的「USB 传歌模式」（`usbmusic.sh`）在当前 TrimUI Brick Stock OS 环境下暂时不可用，已标记为已知问题。传输音乐请暂用 TF 读卡器、无线 SSH 或系统自带 USB 存储功能。
+
+---
+
 ## 📦 TrimUI Brick (Stock OS) 安装指南
 
-1. **下载与安装**：下载 Release 压缩包 `SonataBrick_v1.0.0.zip`，解压得到 `SonataBrick` 文件夹，完整复制到 TF 卡的 `/mnt/SDCARD/Apps/SonataBrick/`。
+1. **下载与安装**：下载 Release 压缩包 `SonataBrick_v1.1.0.zip`，解压得到 `SonataBrick` 文件夹，完整复制到 TF 卡的 `/mnt/SDCARD/Apps/SonataBrick/`。
 2. **放入音乐**：将音乐文件放入 `/mnt/SDCARD/Music/`（支持多层子目录递归扫描）。若专辑音频未内嵌封面，在对应专辑文件夹内放入 `cover.jpg` / `folder.png` 等图片即可自动加载为封面。
 3. **字库回退机制**：应用按以下顺序自动加载 CJK 中日韩字库（如系统自带 FileManager，可直接复用无需重复下载）：
    1. `./fonts/font.otf` / `./fonts/font.ttf`

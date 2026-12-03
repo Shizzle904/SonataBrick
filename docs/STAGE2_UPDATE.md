@@ -1,6 +1,6 @@
 # Stage 2 更新说明（举证清理与底盘抽取：C1–C6 / A1）
 
-本阶段完成了 [SonataBrick_架构重构与性能优化方案.md](file:///D:/Antigravity%20Work/Retro/SonataBrick_%E6%9E%B6%E6%9E%84%E9%87%8D%E6%9E%84%E4%B8%8E%E6%80%A7%E8%83%BD%E4%BC%98%E5%8C%96%E6%96%B9%E6%A1%88.md) 阶段二的全部 7 项任务（全量基于删前举证清单执行，零盲删）：
+本阶段完成了架构重构与性能优化方案阶段二的全部 7 项任务（全量基于删前举证清单执行，零盲删）：
 
 ## 1. 失效文件与冗余测试清理（C1–C2）
 - **C1**：删除已损坏/零引用的 3 个仓库根文件：`build.sh`（缺 `#` Shebang 且指向已废弃的 `dist/Vibe`）、`Dockerfile`（零引用）、`Claude's README.md`（零引用旧版文档）。

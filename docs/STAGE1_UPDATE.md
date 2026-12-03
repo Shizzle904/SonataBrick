@@ -1,6 +1,6 @@
 # Stage 1 更新说明（止血与速赢：A2 / P1–P4 / R1–R3）
 
-本阶段完成了 [SonataBrick_架构重构与性能优化方案.md](file:///D:/Antigravity%20Work/Retro/SonataBrick_%E6%9E%B6%E6%9E%84%E9%87%8D%E6%9E%84%E4%B8%8E%E6%80%A7%E8%83%BD%E4%BC%98%E5%8C%96%E6%96%B9%E6%A1%88.md) 阶段一的全部 8 项高收益修复与构建升级：
+本阶段完成了架构重构与性能优化方案阶段一的全部 8 项高收益修复与构建升级：
 
 ## 1. 构建系统升级（A2）
 - `Makefile`：升级为 `build/obj/%.o` 增量并行编译，启用 `-MMD -MP` 自动头文件依赖、`-ffunction-sections -fdata-sections` 与 `-Wl,--gc-sections` 自动裁剪未用符号（含 `cJSON.c` 中 64 个未用函数），并自动收录 `src/*.c` 与 `src/*/*.c`。
