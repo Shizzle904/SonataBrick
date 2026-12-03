@@ -111,10 +111,16 @@ static void sub_build_items(int which) {
         sub_ids[sub_n++] = M_KEEP_AWAKE;
         sub_ids[sub_n++] = M_ECO;
         sub_ids[sub_n++] = M_CPU;
+        sub_ids[sub_n++] = M_CPU_UV;
         sub_ids[sub_n++] = M_USB_MTP;
     }
     if (sub_sel >= sub_n) sub_sel = sub_n > 0 ? sub_n - 1 : 0;
     if (sub_sel < 0) sub_sel = 0;
+}
+
+static void fmt_mv_x10(int mv_x10, char *out, size_t n) {
+    if ((mv_x10 % 10) == 0) snprintf(out, n, "%d", mv_x10 / 10);
+    else                    snprintf(out, n, "%d.%d", mv_x10 / 10, mv_x10 % 10);
 }
 
 static void menu_format_item(int id, char *label, size_t n, int *accent_out, int *danger_out, const UsbLinkState *ust) {
@@ -206,6 +212,32 @@ static void menu_format_item(int id, char *label, size_t n, int *accent_out, int
                  platform_cpu_mode_label(platform_cpu_get_mode()));
         accent = (platform_cpu_get_mode() != CPU_MODE_DEFAULT);
         break;
+    case M_CPU_UV:
+        if (!platform_cpu_uv_available()) {
+            snprintf(label, n, "%s", TR("CPU 降压: 不可用", "CPU Undervolt: N/A"));
+            accent = 0;
+        } else {
+            CpuUvMode uvm = platform_cpu_uv_get_mode();
+            int uv_mv = platform_cpu_uv_applied_mv_x10();
+            int vcpu  = platform_cpu_vcpu_mv_x10();
+            if (uvm == CPU_UV_OFF) {
+                snprintf(label, n, "%s", TR("CPU 降压: 关闭 (0mV)", "CPU Undervolt: Off (0mV)"));
+                accent = 0;
+            } else if (uv_mv > 0 && vcpu > 0) {
+                char uvs[16], vcs[16];
+                fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
+                fmt_mv_x10(vcpu, vcs, sizeof(vcs));
+                const char *lvl = (uvm == CPU_UV_CONSERVATIVE) ? TR("保守", "Safe") : TR("推荐", "Rec");
+                snprintf(label, n, TR("CPU 降压: %s (-%smV·%smV)", "CPU UV: %s (-%smV·%smV)"),
+                         lvl, uvs, vcs);
+                accent = 1;
+            } else {
+                const char *lvl = (uvm == CPU_UV_CONSERVATIVE) ? TR("保守", "Safe") : TR("推荐", "Rec");
+                snprintf(label, n, TR("CPU 降压: %s (锁频/息屏生效)", "CPU UV: %s (Locked/Eco)"), lvl);
+                accent = 1;
+            }
+        }
+        break;
     case M_LED:
         snprintf(label, n, TR("氛围灯光: %s", "LED Mode: %s"),
                  platform_led_mode_label(platform_led_get_mode()));
@@ -296,7 +328,7 @@ static const CtrlGuideRow *controls_guide_rows(int *out_n) {
 }
 
 static int menu_item_is_adjustable(int id) {
-    return id == M_LANG || id == M_KEEP_AWAKE || id == M_ECO || id == M_CPU || id == M_LED || id == M_DIM ||
+    return id == M_LANG || id == M_KEEP_AWAKE || id == M_ECO || id == M_CPU || id == M_CPU_UV || id == M_LED || id == M_DIM ||
            id == M_SLEEP || id == M_LYRICS || id == M_LRC_OFFSET || id == M_RG || id == M_SORT;
 }
 
@@ -797,7 +829,17 @@ static void menu_step_item(int id, int d, int is_a) {
         int next = ((int)platform_eco_get_mode() + d + ECO_MODE_COUNT) % ECO_MODE_COUNT;
         platform_eco_set_mode((EcoMode)next);
         settings_save();
-        snprintf(msg, sizeof(msg), TR("息屏省电: %s", "Screen-Off Eco: %s"), platform_eco_mode_label((EcoMode)next));
+        int eco_khz = (next == ECO_MODE_LIGHT) ? 816000 : ((next == ECO_MODE_BALANCED) ? 600000 : ((next == ECO_MODE_EXTREME) ? 408000 : 0));
+        int steps = (platform_cpu_uv_available() && eco_khz > 0)
+                    ? platform_cpu_uv_steps_for_khz(eco_khz, platform_cpu_uv_get_mode()) : 0;
+        if (steps > 0) {
+            char uvs[16];
+            fmt_mv_x10(steps * 125, uvs, sizeof(uvs));
+            snprintf(msg, sizeof(msg), TR("息屏省电: %s (降压 -%smV)", "Screen-Off Eco: %s (UV -%smV)"),
+                     platform_eco_mode_label((EcoMode)next), uvs);
+        } else {
+            snprintf(msg, sizeof(msg), TR("息屏省电: %s", "Screen-Off Eco: %s"), platform_eco_mode_label((EcoMode)next));
+        }
         ui_toast(msg);
         break;
     }
@@ -806,8 +848,44 @@ static void menu_step_item(int id, int d, int is_a) {
         platform_cpu_set_mode((CpuMode)next);
         settings_save();
         int mhz = platform_cpu_applied_mhz();
-        if (mhz > 0) snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s (%dMHz)", "CPU Mode: %s (%dMHz)"), platform_cpu_mode_label((CpuMode)next), mhz);
-        else snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s", "CPU Mode: %s"), platform_cpu_mode_label((CpuMode)next));
+        int uv_mv = platform_cpu_uv_applied_mv_x10();
+        int vcpu  = platform_cpu_vcpu_mv_x10();
+        if (mhz > 0 && uv_mv > 0 && vcpu > 0) {
+            char uvs[16], vcs[16];
+            fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
+            fmt_mv_x10(vcpu, vcs, sizeof(vcs));
+            snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s (%dMHz · -%smV → %smV)", "CPU: %s (%dMHz · -%smV -> %smV)"),
+                     platform_cpu_mode_label((CpuMode)next), mhz, uvs, vcs);
+        } else if (mhz > 0) {
+            snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s (%dMHz)", "CPU Mode: %s (%dMHz)"), platform_cpu_mode_label((CpuMode)next), mhz);
+        } else {
+            snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s", "CPU Mode: %s"), platform_cpu_mode_label((CpuMode)next));
+        }
+        ui_toast(msg);
+        break;
+    }
+    case M_CPU_UV: {
+        if (!platform_cpu_uv_available()) {
+            ui_toast(TR("未检测到 tcs4838 降压芯片", "tcs4838 regulator not detected"));
+            break;
+        }
+        int next = ((int)platform_cpu_uv_get_mode() + d + CPU_UV_COUNT) % CPU_UV_COUNT;
+        platform_cpu_uv_set_mode((CpuUvMode)next);
+        settings_save();
+        int uv_mv = platform_cpu_uv_applied_mv_x10();
+        int vcpu  = platform_cpu_vcpu_mv_x10();
+        if (next == CPU_UV_OFF) {
+            snprintf(msg, sizeof(msg), TR("CPU 降压: %s", "CPU UV: %s"), platform_cpu_uv_mode_label((CpuUvMode)next));
+        } else if (uv_mv > 0 && vcpu > 0) {
+            char uvs[16], vcs[16];
+            fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
+            fmt_mv_x10(vcpu, vcs, sizeof(vcs));
+            snprintf(msg, sizeof(msg), TR("CPU 降压: %s (-%smV → %smV)", "CPU UV: %s (-%smV -> %smV)"),
+                     platform_cpu_uv_mode_label((CpuUvMode)next), uvs, vcs);
+        } else {
+            snprintf(msg, sizeof(msg), TR("CPU 降压: %s (锁频/息屏时生效)", "CPU UV: %s (Active on Locked/Eco)"),
+                     platform_cpu_uv_mode_label((CpuUvMode)next));
+        }
         ui_toast(msg);
         break;
     }

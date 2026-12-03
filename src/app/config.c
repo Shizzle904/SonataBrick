@@ -92,10 +92,10 @@ void load_buttons(void) {
 void settings_save(void) {
     FILE *f = fopen("settings.cfg.tmp", "w");
     if (!f) return;
-    fprintf(f, "theme=%s\nvis=%d\nled=%d\nled_mode=%d\nlang=%s\nkeep_awake=%d\neco_mode=%d\ncpu_mode=%d\n",
+    fprintf(f, "theme=%s\nvis=%d\nled=%d\nled_mode=%d\nlang=%s\nkeep_awake=%d\neco_mode=%d\ncpu_uv_mode=%d\ncpu_mode=%d\n",
             themes[theme_cur].name, vis_mode, platform_led_get_mode() != LED_MODE_OFF ? 1 : 0,
             (int)platform_led_get_mode(), g_ui_lang == LANG_ZH ? "zh" : "en",
-            g_keep_awake_cfg, (int)platform_eco_get_mode(), (int)platform_cpu_get_mode());
+            g_keep_awake_cfg, (int)platform_eco_get_mode(), (int)platform_cpu_uv_get_mode(), (int)platform_cpu_get_mode());
     fprintf(f, "usb_link_enabled=%d\nusb_hi_res_32bit=%d\nusb_native_rate=%d\nusb_hotplug_mode=%d\nusb_dim_eq_preset=%d\nusb_bypass_builtin_eq=%d\nreplaygain=%d\nsort_mode=%d\nlrc_view=%d\neq=",
             g_usb_cfg.enabled, g_usb_cfg.hi_res_32bit, g_usb_cfg.native_rate,
             g_usb_cfg.hotplug_mode, g_usb_cfg.dim_eq_preset, g_usb_cfg.auto_bypass_builtin_eq,
@@ -128,6 +128,10 @@ void settings_load(void) {
         else if (!strncmp(line, "eco_mode=", 9)) {
             int m = atoi(line + 9);
             if (m >= 0 && m < ECO_MODE_COUNT) platform_eco_set_mode((EcoMode)m);
+        }
+        else if (!strncmp(line, "cpu_uv_mode=", 12)) {
+            int m = atoi(line + 12);
+            if (m >= 0 && m < CPU_UV_COUNT) platform_cpu_uv_set_mode((CpuUvMode)m);
         }
         else if (!strncmp(line, "cpu_mode=", 9)) {
             int m = atoi(line + 9);
