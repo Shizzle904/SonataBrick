@@ -18,7 +18,7 @@ static const char *bt_names[BT_COUNT] = {
 
 Hotkey hks[HK_N];
 int audio_log = 0;
-int start_dim = 0;         /* 1 = START directly enters Dim/Night mode; 0 = Shuffle/Album (long-press SELECT or MENU for Dim) */
+int start_dim = 0;         /* 1 = START also enters Dim/Night mode; 0 = Shuffle/Album (SELECT or MENU toggles Dim) */
 int toast_on  = 1;
 int clock_12h = 0;
 int vis_ms    = 33;        /* vis_ms: milliseconds per visualizer frame */

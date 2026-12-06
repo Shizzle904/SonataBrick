@@ -10,11 +10,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
-/* ============================ input state ============================ */
-int    sel_down = 0;
-int    sel_long_fired = 0;
-Uint32 sel_down_ms = 0;
-
 /* ---------- hold-to-repeat for the d-pad ---------- */
 static int    held[4];
 static Uint32 nextfire[4];
@@ -48,11 +43,13 @@ void input_poll_repeat(Uint32 now) {
 void press(int bt) {
     dirty = 1;
     g_now_active_ms = SDL_GetTicks();
-    if (platform_is_screen_off()) { if (bt == BT_SELECT) wake(); return; }
+    if (platform_is_screen_off()) {
+        if (bt == BT_SELECT && !platform_powerkey_active()) wake();
+        return;
+    }
     if (g_poweroff_modal) { poweroff_modal_press(bt); return; }
     if (platform_is_dim_mode()) {
-        if (bt == BT_SELECT) { screen_off_enter(); return; }
-        if (bt == BT_B || bt == BT_MENU || bt == BT_START) {
+        if (bt == BT_SELECT || bt == BT_B || bt == BT_MENU || bt == BT_START) {
             g_dim_last_a_ms = 0;
             set_dim_mode_with_eq(0);
             ui_toast(TR("已退出暗屏模式", "Dim Mode Off"));
@@ -65,7 +62,7 @@ void press(int bt) {
                 ui_toast(s.paused ? TR("已暂停", "Paused") : TR("继续播放", "Playing"));
             } else {
                 g_dim_last_a_ms = now;
-                ui_toast(TR("再按一次 A 暂停/继续 (START 退出暗屏)", "Press A again to pause/play (START exit dim)"));
+                ui_toast(TR("再按一次 A 暂停/继续 (SELECT/B 退出暗屏)", "Press A again to pause/play (SELECT/B exit dim)"));
             }
         }
         return;
@@ -75,10 +72,16 @@ void press(int bt) {
         return;
     }
     if (bt == BT_MENU && scr != SCR_USB_AUDIO && scr != SCR_USB_DAC_DETAIL) { open_menu(); return; }
-    if (bt == BT_SELECT) { screen_off_enter(); return; }
-    if (start_dim && bt == BT_START && (scr == SCR_NOW || (scr == SCR_GRID && !on_dl()))) {
+    if (bt == BT_SELECT) {
+        g_dim_last_a_ms = 0;
         set_dim_mode_with_eq(1);
-        ui_toast(TR("已进入暗屏模式 (双击 A 暂停 / B 或 START 退出)", "Dim Mode On (2xA Pause / B or START Exit)"));
+        ui_toast(TR("已进入暗屏模式 (双击 A 暂停 / SELECT 或 B 退出)", "Dim Mode On (2xA Pause / SELECT or B Exit)"));
+        return;
+    }
+    if (start_dim && bt == BT_START && (scr == SCR_NOW || (scr == SCR_GRID && !on_dl()))) {
+        g_dim_last_a_ms = 0;
+        set_dim_mode_with_eq(1);
+        ui_toast(TR("已进入暗屏模式 (双击 A 暂停 / SELECT 或 B 退出)", "Dim Mode On (2xA Pause / SELECT or B Exit)"));
         return;
     }
     if (scr >= 0 && scr < SCR_COUNT && g_screens[scr] && g_screens[scr]->on_press) {
@@ -125,7 +128,10 @@ void process_event(const SDL_Event *e) {
     switch (e->type) {
     case SDL_KEYDOWN: {
         if (e->key.repeat) break;
-        if (platform_is_screen_off()) { if (e->key.keysym.sym == SDLK_TAB) wake(); break; }
+        if (platform_is_screen_off()) {
+            if (e->key.keysym.sym == SDLK_TAB && !platform_powerkey_active()) wake();
+            break;
+        }
         int k = e->key.keysym.sym;
         if (k == SDLK_UP) dir_press(BT_UP); else if (k == SDLK_DOWN) dir_press(BT_DOWN);
         else if (k == SDLK_LEFT) dir_press(BT_LEFT); else if (k == SDLK_RIGHT) dir_press(BT_RIGHT);
@@ -136,33 +142,21 @@ void process_event(const SDL_Event *e) {
         else if (k == SDLK_l) press(BT_L1); else if (k == SDLK_r) press(BT_R1);
         else if (k == SDLK_PAGEUP) press(BT_L2); else if (k == SDLK_PAGEDOWN) press(BT_R2);
         else if (k == SDLK_s) press(BT_START);
-        else if (k == SDLK_TAB) {
-            if (!platform_is_dim_mode() && !g_poweroff_modal) {
-                sel_down = 1; sel_long_fired = 0; sel_down_ms = SDL_GetTicks();
-            } else press(BT_SELECT);
-        }
+        else if (k == SDLK_TAB) press(BT_SELECT);
         break;
     }
     case SDL_KEYUP: {
         int k = e->key.keysym.sym;
         if (k == SDLK_UP) dir_release(BT_UP); else if (k == SDLK_DOWN) dir_release(BT_DOWN);
         else if (k == SDLK_LEFT) dir_release(BT_LEFT); else if (k == SDLK_RIGHT) dir_release(BT_RIGHT);
-        else if (k == SDLK_TAB) { if (sel_down && !sel_long_fired) press(BT_SELECT); sel_down = 0; }
         break;
     }
     case SDL_JOYBUTTONDOWN:
-        if (platform_is_screen_off()) { if (jmap[BT_SELECT] == e->jbutton.button) wake(); break; }
-        if (jmap[BT_SELECT] == e->jbutton.button && !platform_is_dim_mode() && !g_poweroff_modal) {
-            sel_down = 1; sel_long_fired = 0; sel_down_ms = SDL_GetTicks();
+        if (platform_is_screen_off()) {
+            if (jmap[BT_SELECT] == e->jbutton.button && !platform_powerkey_active()) wake();
             break;
         }
         for (int i = BT_A; i < BT_COUNT; i++) if (jmap[i] == e->jbutton.button) { press(i); break; }
-        break;
-    case SDL_JOYBUTTONUP:
-        if (jmap[BT_SELECT] == e->jbutton.button) {
-            if (sel_down && !sel_long_fired && !platform_is_screen_off()) press(BT_SELECT);
-            sel_down = 0;
-        }
         break;
     case SDL_JOYHATMOTION: {
         int v = e->jhat.value;

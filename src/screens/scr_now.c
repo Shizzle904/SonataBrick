@@ -249,8 +249,8 @@ static void draw_now_dim(int song) {
     char t1[16], t2[16];
     fmt_time(sn.elapsed, t1); fmt_time(sn.dur, t2);
     const char *hint = sn.paused
-        ? TR("已暂停  \xC2\xB7  双击 A 继续  \xC2\xB7  B / START 退出暗屏", "Paused  \xC2\xB7  2xA Play  \xC2\xB7  B / START Exit")
-        : TR("暗夜床头  \xC2\xB7  双击 A 暂停  \xC2\xB7  B / START 退出暗屏", "Bedside Mode  \xC2\xB7  2xA Pause  \xC2\xB7  B / START Exit");
+        ? TR("已暂停  \xC2\xB7  双击 A 继续  \xC2\xB7  SELECT / B 退出暗屏", "Paused  \xC2\xB7  2xA Play  \xC2\xB7  SELECT / B Exit")
+        : TR("暗夜床头  \xC2\xB7  双击 A 暂停  \xC2\xB7  SELECT / B 退出暗屏", "Bedside Mode  \xC2\xB7  2xA Pause  \xC2\xB7  SELECT / B Exit");
     draw_text(F_S, t1, bx, by - S(36), S(120), 0, c_sub);
     draw_text(F_S, hint, W / 2, by - S(36), bw - S(220), 1, c_dim);
     if (sn.dur > 0) draw_text(F_S, t2, bx + bw, by - S(36), S(120), 2, c_sub);

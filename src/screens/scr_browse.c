@@ -230,15 +230,15 @@ static void draw_playlists(View *v, int n) {
     draw_mini_player();
     draw_footer(v->sel == 0
         ? (start_dim
-           ? TR("A 新建   L1/R1 切页   START 暗屏   Y 正在播放   SELECT 息屏   MENU 菜单",
-                "A Create   L1/R1 Tabs   START Dim   Y Now playing   SELECT Screen off   MENU Options")
-           : TR("A 新建   L1/R1 切页   START 全部随机   Y 正在播放   SELECT 息屏   MENU 菜单",
-                "A Create   L1/R1 Tabs   START Shuffle all   Y Now playing   SELECT Screen off   MENU Options"))
+           ? TR("A 新建   L1/R1 切页   START 暗屏   Y 正在播放   SELECT 暗屏   MENU 菜单",
+                "A Create   L1/R1 Tabs   START Dim   Y Now playing   SELECT Dim   MENU Options")
+           : TR("A 新建   L1/R1 切页   START 全部随机   Y 正在播放   SELECT 暗屏   MENU 菜单",
+                "A Create   L1/R1 Tabs   START Shuffle all   Y Now playing   SELECT Dim   MENU Options"))
         : (start_dim
-           ? TR("A 打开   X 删除   L1/R1 切页   START 暗屏   Y 正在播放   SELECT 息屏   MENU 菜单",
-                "A Open   X Delete   L1/R1 Tabs   START Dim   Y Now playing   SELECT Screen off   MENU Options")
-           : TR("A 打开   X 删除   L1/R1 切页   START 全部随机   Y 正在播放   SELECT 息屏   MENU 菜单",
-                "A Open   X Delete   L1/R1 Tabs   START Shuffle all   Y Now playing   SELECT Screen off   MENU Options")));
+           ? TR("A 打开   X 删除   L1/R1 切页   START 暗屏   Y 正在播放   SELECT 暗屏   MENU 菜单",
+                "A Open   X Delete   L1/R1 Tabs   START Dim   Y Now playing   SELECT Dim   MENU Options")
+           : TR("A 打开   X 删除   L1/R1 切页   START 全部随机   Y 正在播放   SELECT 暗屏   MENU 菜单",
+                "A Open   X Delete   L1/R1 Tabs   START Shuffle all   Y Now playing   SELECT Dim   MENU Options")));
     draw_header(v, n);
 }
 
@@ -398,21 +398,21 @@ void draw_browse(void) {
     draw_jump_bubble();
     draw_footer(v->kind == VK_PL_SONGS
         ? (start_dim
-           ? TR("A 播放   B 返回   START 暗屏   X 移除歌曲   Y 正在播放   SELECT 息屏   MENU 菜单",
-                "A Play   B Back   START Dim   X Remove song   Y Now playing   SELECT Screen off   MENU Options")
-           : TR("A 播放   B 返回   START 随机   X 移除歌曲   Y 正在播放   SELECT 息屏   MENU 菜单",
-                "A Play   B Back   START Shuffle   X Remove song   Y Now playing   SELECT Screen off   MENU Options"))
+           ? TR("A 播放   B 返回   START 暗屏   X 移除歌曲   Y 正在播放   SELECT 暗屏   MENU 菜单",
+                "A Play   B Back   START Dim   X Remove song   Y Now playing   SELECT Dim   MENU Options")
+           : TR("A 播放   B 返回   START 随机   X 移除歌曲   Y 正在播放   SELECT 暗屏   MENU 菜单",
+                "A Play   B Back   START Shuffle   X Remove song   Y Now playing   SELECT Dim   MENU Options"))
         : vd == 0
         ? (start_dim
-           ? TR("A 打开/播放   L1/R1 切页   START 暗屏   X 随机开关   Y 正在播放   SELECT 息屏   MENU 菜单",
-                "A Open/Play   L1/R1 Tabs   START Dim   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options")
-           : TR("A 打开/播放   L1/R1 切页   START 全部随机   X 随机开关   Y 正在播放   SELECT 息屏   MENU 菜单",
-                "A Open/Play   L1/R1 Tabs   START Shuffle all   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options"))
+           ? TR("A 打开/播放   L1/R1 切页   START 暗屏   X 随机开关   Y 正在播放   SELECT 暗屏   MENU 菜单",
+                "A Open/Play   L1/R1 Tabs   START Dim   X Shuffle on/off   Y Now playing   SELECT Dim   MENU Options")
+           : TR("A 打开/播放   L1/R1 切页   START 全部随机   X 随机开关   Y 正在播放   SELECT 暗屏   MENU 菜单",
+                "A Open/Play   L1/R1 Tabs   START Shuffle all   X Shuffle on/off   Y Now playing   SELECT Dim   MENU Options"))
         : (start_dim
-           ? TR("A 打开/播放   B 返回   START 暗屏   X 随机开关   Y 正在播放   SELECT 息屏   MENU 菜单",
-                "A Open/Play   B Back   START Dim   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options")
-           : TR("A 打开/播放   B 返回   START 全部随机   X 随机开关   Y 正在播放   SELECT 息屏   MENU 菜单",
-                "A Open/Play   B Back   START Shuffle all   X Shuffle on/off   Y Now playing   SELECT Screen off   MENU Options")));
+           ? TR("A 打开/播放   B 返回   START 暗屏   X 随机开关   Y 正在播放   SELECT 暗屏   MENU 菜单",
+                "A Open/Play   B Back   START Dim   X Shuffle on/off   Y Now playing   SELECT Dim   MENU Options")
+           : TR("A 打开/播放   B 返回   START 全部随机   X 随机开关   Y 正在播放   SELECT 暗屏   MENU 菜单",
+                "A Open/Play   B Back   START Shuffle all   X Shuffle on/off   Y Now playing   SELECT Dim   MENU Options")));
 }
 
 static void push_view(int kind, int param) {

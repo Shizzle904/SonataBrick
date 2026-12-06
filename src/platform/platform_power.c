@@ -161,6 +161,8 @@ void platform_keep_awake_shutdown(void) {
     keep_awake_apply_hw(0);
 }
 
+int platform_powerkey_active(void) { return g_pwr_fd >= 0; }
+
 PowerKeyEvent platform_powerkey_poll(unsigned int now_ms) {
     if (g_pwr_fd < 0) return PWRKEY_NONE;
     PowerKeyEvent ret = PWRKEY_NONE;

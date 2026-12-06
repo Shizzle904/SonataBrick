@@ -111,8 +111,6 @@ extern int    toast_on;
 extern int    clock_12h;
 extern int    vis_ms;
 extern int    axis_l2, axis_r2;
-extern int    sel_down, sel_long_fired;
-extern Uint32 sel_down_ms;
 
 /* Core app state (owned by main.c) */
 extern int           scr, dirty, pending_song, anim;

@@ -315,7 +315,7 @@ static const CtrlGuideRow *controls_guide_rows(int *out_n) {
     rows[n++] = (CtrlGuideRow){ 0, "START", "START",
         start_dim ? "进入暗夜护眼模式 (双击 A 暂停 / B 退出)" : "跳转到当前歌曲所属专辑",
         start_dim ? "Enter Dim Mode (2xA Pause / B Exit)" : "Jump to Current Song's Album" };
-    rows[n++] = (CtrlGuideRow){ 0, "SELECT", "SELECT", "短按立即息屏 / 长按进入暗夜模式", "Short: Screen Off / Long: Dim Mode" };
+    rows[n++] = (CtrlGuideRow){ 0, "SELECT", "SELECT", "进入 / 退出暗屏模式 (双击 A 暂停)", "Toggle Dim Mode (2xA Pause)" };
     rows[n++] = (CtrlGuideRow){ 0, "MENU", "MENU", "打开功能设置与分类子菜单", "Open Settings & Submenus" };
     rows[n++] = (CtrlGuideRow){ 0, "5 秒静默", "5s Idle", "播放中无操作自动精简 UI，按任意键恢复", "Auto-minimal UI while playing; any key restores" };
     rows[n++] = (CtrlGuideRow){ 1, "曲库浏览与全局按键", "Library & Global Controls", "", "" };
@@ -902,7 +902,7 @@ static void menu_step_item(int id, int d, int is_a) {
         int next = !platform_is_dim_mode();
         set_dim_mode_with_eq(next);
         if (next) { menu_open = 0; sub_open = 0; }
-        ui_toast(next ? TR("暗夜模式已开启 (双击 A 暂停 / B 退出)", "Dim Mode On (2xA Pause / B Exit)")
+        ui_toast(next ? TR("暗夜模式已开启 (双击 A 暂停 / SELECT 或 B 退出)", "Dim Mode On (2xA Pause / SELECT or B Exit)")
                       : TR("暗夜模式已关闭", "Dim Mode Off"));
         break;
     }

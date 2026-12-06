@@ -87,6 +87,7 @@ typedef enum {
 void          platform_keep_awake_set(int enabled);
 int           platform_keep_awake_get(void);
 void          platform_keep_awake_shutdown(void);
+int           platform_powerkey_active(void);
 PowerKeyEvent platform_powerkey_poll(unsigned int now_ms);
 
 /* Foreground/background hardware handoff (yields CPU/LED/power-key/daemons to games in BG) */

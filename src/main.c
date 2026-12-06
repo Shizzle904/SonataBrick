@@ -208,7 +208,7 @@ int main(int argc, char **argv) {
         /* P8: Relaxed power-key poll cadence (200ms screen-off / 250ms idle vs 60ms/80ms) */
         int to = bg ? (sleep_fading ? 100 : 2000)
                : scr_off ? (sleep_fading ? 60 : (platform_keep_awake_get() ? 200 : 500))
-               : (any_held() || anim || sel_down || g_seek_pending || g_clean_animating) ? 16
+               : (any_held() || anim || g_seek_pending || g_clean_animating) ? 16
                : art_loader_busy() ? 20
                : (g_usb_launching || g_usb_toggling || __atomic_load_n(&g_tag_saving, __ATOMIC_RELAXED) || sleep_fading) ? 100
                : (on_dl() && dl_busy()) ? 200
@@ -236,15 +236,6 @@ int main(int argc, char **argv) {
                 g_poweroff_modal = 1;
                 dirty = 1;
             }
-        }
-
-        /* Long-press SELECT (>= 600ms) enters Dim/Night mode */
-        if (!bg && sel_down && !sel_long_fired && !platform_is_screen_off() && !platform_is_dim_mode() &&
-            (now - sel_down_ms) >= 600u) {
-            sel_long_fired = 1;
-            set_dim_mode_with_eq(1);
-            ui_toast(TR("已进入暗屏模式 (双击 A 暂停 / B 或 START 退出)", "Dim Mode On (2xA Pause / B or START Exit)"));
-            dirty = 1;
         }
 
         input_poll_repeat(now);
