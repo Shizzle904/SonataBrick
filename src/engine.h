@@ -31,7 +31,8 @@ typedef struct {
     int          num_supported_rates;
     unsigned int dac_fmt_mask; /* ENGINE_DAC_FMT_* probed from /proc/asound/cardN/stream0 */
     int          max_native_dsd_osr; /* 0 = none, 64 / 128 / 256 */
-    OsAlgo       oversample_algo;
+    OsOutMode    oversample_out_mode;
+    OsFilter     oversample_filter;
     OsMult       oversample_mult;
     OsDsdMode    oversample_dsd_mode; /* OS_DSD_MODE_NATIVE (default) / OS_DSD_MODE_DOP */
     int          oversample_headroom; /* OsHeadroomMode: 0=off, 1=static -1.5dB, 2=dynamic True-Peak */
@@ -51,8 +52,9 @@ typedef struct {
     int    src_channels;
     int    src_bitrate_kbps;
     char   src_codec[24];
-    OsAlgo os_algo;        /* Effective active oversampling algorithm */
-    int    os_factor;      /* Effective factor (1/2/4/8 for PCM, 64/128/256 for DSD) */
+    OsOutMode os_out_mode;   /* Effective active output engine */
+    OsFilter  os_filter;     /* Effective active pre-filter */
+    int       os_factor;     /* Effective factor (1/2/4/8 for PCM, 64/128/256 for DSD) */
     int    os_is_dop;      /* 1 = active DoP v1.1 DSD64/DSD128 transport */
     int    os_is_native_dsd; /* 1 = active ALSA direct Native DSD transport */
 } EngineAudioInfo;

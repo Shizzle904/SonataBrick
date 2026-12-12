@@ -346,21 +346,22 @@ void draw_now(void) {
             fmt_rate_khz(ainfo.sample_rate, sr_s, sizeof(sr_s));
             if (ainfo.using_usb) {
                 if (ainfo.os_is_native_dsd) {
-                    const char *dsd_tag = (ainfo.os_factor >= 256) ? "DSD256"
-                                        : (ainfo.os_factor >= 128) ? "DSD128" : "DSD64";
-                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 Native %s \xC2\xB7 %s", dsd_tag, sr_s);
+                    char cb[48];
+                    os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
+                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 Native %s \xC2\xB7 %s", cb, sr_s);
                     draw_pill_badge(tx, pill_y, tw, badge, (SDL_Color){ 205, 165, 255, 255 },
                                     34, 22, 58, 220, 180, 130, 255, 225);
                 } else if (ainfo.os_is_dop) {
-                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 DoP %s \xC2\xB7 %s",
-                             ainfo.os_factor == 128 ? "DSD128" : "DSD64", sr_s);
+                    char cb[48];
+                    os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
+                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 DoP %s \xC2\xB7 %s", cb, sr_s);
                     draw_pill_badge(tx, pill_y, tw, badge, (SDL_Color){ 115, 195, 255, 255 },
                                     16, 36, 58, 215, 100, 175, 255, 220);
-                } else if (ainfo.os_algo != OS_ALGO_OFF && ainfo.os_factor > 1) {
-                    const OsAlgoMeta *om = os_algo_meta(ainfo.os_algo);
+                } else if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
+                    const OsFilterMeta *fm = os_filter_meta(ainfo.os_filter);
                     const char *bd_s = (ainfo.hw_bit_depth == 32 ? "32-bit" : (ainfo.hw_bit_depth == 24 ? "24-bit" : "16-bit"));
                     snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 %s%s \xC2\xB7 %s (%dx %s)",
-                             bd_s, ainfo.direct_hw ? " hw" : "", sr_s, ainfo.os_factor, om->short_badge);
+                             bd_s, ainfo.direct_hw ? " hw" : "", sr_s, ainfo.os_factor, fm->short_badge);
                     draw_pill_badge(tx, pill_y, tw, badge, ACCENT,
                                     14, 42, 40, 210, ACCENT.r, ACCENT.g, ACCENT.b, 210);
                 } else {

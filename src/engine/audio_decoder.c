@@ -121,7 +121,7 @@ static int decode_track(int gen, int pos, double seek,
     OsPlan plan;
     device_plan_audio(cc->sample_rate, &local_cfg, &plan);
     int need_rate_switch = local_cfg.use_usb &&
-                           (local_cfg.native_rate || local_cfg.oversample_algo != OS_ALGO_OFF || cur_native_dsd_fmt != 0u) &&
+                           (local_cfg.native_rate || local_cfg.oversample_out_mode != OS_OUT_OFF || cur_native_dsd_fmt != 0u) &&
                            (plan.target_rate != cur_rate || plan.native_dsd_fmt != cur_native_dsd_fmt);
     int need_dop_drain = (plan.is_dop != prev_is_dop) || (plan.is_native_dsd != prev_is_native_dsd);
 
@@ -168,7 +168,7 @@ static int decode_track(int gen, int pos, double seek,
                 cur_native_dsd_fmt, cur_rate);
         plan.is_native_dsd = 0;
         plan.native_dsd_fmt = 0u;
-        plan.eff_algo = OS_ALGO_OFF;
+        plan.eff_out = OS_OUT_OFF;
         plan.factor = 1;
         plan.swr_rate = cur_rate;
     }
@@ -176,22 +176,22 @@ static int decode_track(int gen, int pos, double seek,
         fprintf(stderr, "[AUDIO] DoP blocked (sdl_fmt=0x%x hw_bits=%d rate=%d want=%d) -> fallback PCM\n",
                 (unsigned)cur_fmt, cur_hw_bits, cur_rate, plan.target_rate);
         plan.is_dop = 0;
-        plan.eff_algo = OS_ALGO_OFF;
+        plan.eff_out = OS_OUT_OFF;
         plan.factor = 1;
         plan.swr_rate = cur_rate;
     }
-    if (!plan.is_dop && !plan.is_native_dsd && plan.eff_algo != OS_ALGO_OFF && plan.target_rate != cur_rate) {
-        plan.eff_algo = OS_ALGO_OFF;
+    if (!plan.is_dop && !plan.is_native_dsd && plan.eff_out != OS_OUT_OFF && plan.target_rate != cur_rate) {
+        plan.eff_out = OS_OUT_OFF;
         plan.factor = 1;
         plan.swr_rate = cur_rate;
     }
 
-    int swr_out_rate = (plan.eff_algo != OS_ALGO_OFF) ? plan.swr_rate : cur_rate;
-    if (plan.eff_algo != OS_ALGO_OFF) {
-        os = os_create_ex(plan.eff_algo, swr_out_rate, plan.factor,
+    int swr_out_rate = (plan.eff_out != OS_OUT_OFF) ? plan.swr_rate : cur_rate;
+    if (plan.eff_out != OS_OUT_OFF) {
+        os = os_create_v2(plan.eff_out, plan.eff_filter, swr_out_rate, plan.factor,
                           local_cfg.oversample_headroom, plan.native_dsd_fmt);
         if (!os) {
-            plan.eff_algo = OS_ALGO_OFF;
+            plan.eff_out = OS_OUT_OFF;
             plan.is_dop = 0;
             plan.is_native_dsd = 0;
             plan.native_dsd_fmt = 0u;
@@ -199,10 +199,14 @@ static int decode_track(int gen, int pos, double seek,
             swr_out_rate = cur_rate;
         }
     }
-    fprintf(stderr, "[AUDIO] track plan: src=%d -> swr=%d -> out=%d algo=%d(%s) x%d dop=%d nat_dsd=0x%x hw_bits=%d\n",
-            cc->sample_rate, swr_out_rate, cur_rate, (int)plan.eff_algo,
-            os_algo_meta(plan.eff_algo)->short_badge, plan.factor, plan.is_dop,
-            plan.native_dsd_fmt, cur_hw_bits);
+    {
+        char cbadge[48];
+        os_combo_badge(plan.eff_out, plan.eff_filter, cbadge, sizeof(cbadge));
+        fprintf(stderr, "[AUDIO] track plan: src=%d -> swr=%d -> out=%d mode=%d flt=%d(%s) x%d dop=%d nat_dsd=0x%x hw_bits=%d\n",
+                cc->sample_rate, swr_out_rate, cur_rate, (int)plan.eff_out, (int)plan.eff_filter,
+                cbadge[0] ? cbadge : "Off", plan.factor, plan.is_dop,
+                plan.native_dsd_fmt, cur_hw_bits);
+    }
 
     /* Unified 32-bit float internal pipeline: preserves >0 dBFS inter-sample peaks
      * into ReplayGain/EQ and avoids double 16-bit quantization. 16/24-bit integer
@@ -249,7 +253,8 @@ static int decode_track(int gen, int pos, double seek,
     if (eff_bits <= 0 && is_lossless_int) {
         eff_bits = (cc->sample_fmt == AV_SAMPLE_FMT_S16 || cc->sample_fmt == AV_SAMPLE_FMT_S16P) ? 16 : 24;
     }
-    mk.os_algo = os ? plan.eff_algo : OS_ALGO_OFF;
+    mk.os_out_mode = os ? plan.eff_out : OS_OUT_OFF;
+    mk.os_filter = os ? plan.eff_filter : OS_FLT_SOXR_LIN;
     mk.os_factor = os ? plan.factor : 1;
     mk.is_dop = (os && plan.is_dop) ? 1 : 0;
     mk.is_native_dsd = (os && plan.is_native_dsd) ? 1 : 0;

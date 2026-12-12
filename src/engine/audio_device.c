@@ -49,12 +49,14 @@ void device_plan_audio(int src_rate, const EngineAudioConfig *cfg, OsPlan *out_p
         out_plan->target_rate = DEFAULT_OUT_RATE;
         out_plan->swr_rate = DEFAULT_OUT_RATE;
         out_plan->factor = 1;
-        out_plan->eff_algo = OS_ALGO_OFF;
+        out_plan->eff_out = OS_OUT_OFF;
+        out_plan->eff_filter = OS_FLT_SOXR_LIN;
         return;
     }
     unsigned int eff_mask = cfg->hi_res_32bit ? cfg->dac_fmt_mask : ENGINE_DAC_FMT_S16;
     int eff_dsd_osr = cfg->hi_res_32bit ? cfg->max_native_dsd_osr : 0;
-    os_plan_target_ex(src_rate, cfg->oversample_algo, cfg->oversample_mult, cfg->oversample_dsd_mode,
+    os_plan_target_v2(src_rate, cfg->oversample_out_mode, cfg->oversample_filter,
+                      cfg->oversample_mult, cfg->oversample_dsd_mode,
                       cfg->supported_rates, cfg->num_supported_rates,
                       eff_mask, eff_dsd_osr, cfg->sw_vol_fallback,
                       cfg->native_rate, DEFAULT_OUT_RATE, out_plan);
@@ -159,7 +161,8 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
             g_eng.cur.is_dop = 0;
             g_eng.cur.is_native_dsd = 0;
             g_eng.cur.native_dsd_fmt = 0u;
-            g_eng.cur.os_algo = OS_ALGO_OFF;
+            g_eng.cur.os_out_mode = OS_OUT_OFF;
+            g_eng.cur.os_filter = OS_FLT_SOXR_LIN;
             g_eng.cur.os_factor = 1;
             __atomic_store_n(&g_eng.out_rate, new_rate, __ATOMIC_RELEASE);
             g_eng.out_format = AUDIO_S32SYS;
@@ -317,7 +320,8 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
     g_eng.cur.is_dop = 0;
     g_eng.cur.is_native_dsd = 0;
     g_eng.cur.native_dsd_fmt = 0u;
-    g_eng.cur.os_algo = OS_ALGO_OFF;
+    g_eng.cur.os_out_mode = OS_OUT_OFF;
+    g_eng.cur.os_filter = OS_FLT_SOXR_LIN;
     g_eng.cur.os_factor = 1;
     __atomic_store_n(&g_eng.out_rate, new_rate, __ATOMIC_RELEASE);
     g_eng.out_format = have.format;
@@ -423,7 +427,8 @@ void engine_get_audio_info(EngineAudioInfo *out) {
         out->src_channels = g_eng.cur.src_ch;
         out->src_bitrate_kbps = g_eng.cur.src_kbps;
         snprintf(out->src_codec, sizeof(out->src_codec), "%s", g_eng.cur.src_codec);
-        out->os_algo = g_eng.cur.os_algo;
+        out->os_out_mode = g_eng.cur.os_out_mode;
+        out->os_filter = g_eng.cur.os_filter;
         out->os_factor = g_eng.cur.os_factor > 0 ? g_eng.cur.os_factor : 1;
         out->os_is_dop = g_eng.cur.is_dop;
         out->os_is_native_dsd = g_eng.cur.is_native_dsd;

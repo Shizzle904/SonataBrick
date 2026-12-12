@@ -26,7 +26,8 @@ typedef struct {
     double  dur, offset;
     int     src_rate, src_bits, src_ch, src_kbps;
     int     needs_dither;               /* 0 = untouched lossless int PCM <= hw_bits (bit-exact) */
-    OsAlgo       os_algo;               /* effective oversampling algorithm for this track */
+    OsOutMode    os_out_mode;           /* effective output engine for this track */
+    OsFilter     os_filter;             /* effective pre-filter for this track */
     int          os_factor;             /* 1/2/4/8 or 64/128/256 */
     int          is_dop;                /* 1 = ring holds packed DoP v1.1 S32_LE stereo pairs */
     int          is_native_dsd;         /* 1 = ring holds packed Native DSD words */

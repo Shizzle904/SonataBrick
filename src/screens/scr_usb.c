@@ -500,9 +500,9 @@ static void step_usb_audio_option(int opt, int d, int is_a_press) {
         }
         break;
     case 5:
-        if (!ust.eq_enabled && os_algo_meta(g_os_algo)->is_dsd) {
-            ui_toast(TR("DoP DSD 模式不支持叠加 USB EQ（请先切回 PCM）",
-                        "USB EQ blocked during DoP DSD (switch to PCM first)"));
+        if (!ust.eq_enabled && os_out_meta(g_os_out_mode)->is_dsd) {
+            ui_toast(TR("DSD 模式不支持叠加 USB EQ（请先切回 PCM）",
+                        "USB EQ blocked during DSD (switch to PCM first)"));
             break;
         }
         if (usbaudio_link_set_eq_enabled(!ust.eq_enabled) == 0) {

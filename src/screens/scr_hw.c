@@ -1,11 +1,13 @@
 /*
- * Tabbed Hardware, Power & SoC Oversampling Screen (SCR_HW):
+ * Tabbed Hardware, Power & HQPlayer-Style SoC Oversampling Screen (SCR_HW):
  *   Tab 0: Power & CPU (Dim, LED, Keep-Awake, Eco, CPU Freq, CPU UV, USB MTP)
- *   Tab 1: SoC Oversampling (Decoupled multi-tier FIR / FFT / libsoxr / r8brain / DoP DSD)
+ *   Tab 1: SoC Oversampling (Two-Stage Decoupled: Output Engine x Pre-Filter)
  *   Tab 2: USB Audio Hub (Quick status + jump to USB Audio / DAC Hardware Details)
  * Includes:
- *   - Categorized scrollable popup filter picker modal grouped by CPU/Eco performance tier
- *   - Non-blocking CPU/Eco tier-exceeded confirmation modal with Boost or Cancel
+ *   - Output Engine picker modal (Off / PCM / DSD64~256 & Trellis EC)
+ *   - Categorized Pre-Filter picker modal (Character Styles / High-Prec Reference / DSD Direct)
+ *     with concise Objective Spec + Listening Impression preview card
+ *   - Non-blocking CPU/Eco tier-exceeded confirmation modal (Boost / Keep / Cancel)
  */
 #include "../app_state.h"
 
@@ -28,28 +30,30 @@ static int    g_hw_tab = HW_TAB_POWER;
 static int    g_hw_prev_scr = SCR_GRID;
 static int    g_hw_sel[HW_TAB_COUNT] = { 0, 0, 0 };
 
-/* Categorized filter picker popup modal state */
+/* Unified Picker Modal: kind 0 = Output Engine, kind 1 = Categorized Pre-Filter */
 typedef struct {
-    int    is_header;
-    OsTier tier;
-    OsAlgo algo;
+    int is_header;
+    int group;      /* OsFilterGroup (kind==1) or 0=Off/PCM, 1=DSD (kind==0) */
+    int value;      /* OsOutMode (kind==0) or OsFilter (kind==1) */
 } PickerRow;
 
-#define PICKER_MAX_ROWS (OS_TIER_COUNT + OS_ALGO_COUNT)
+#define PICKER_MAX_ROWS 32
 static int       g_os_picker_open   = 0;
+static int       g_os_picker_kind   = 0; /* 0 = Output Engine, 1 = Pre-Filter */
 static PickerRow g_os_picker_rows[PICKER_MAX_ROWS];
 static int       g_os_picker_nrows  = 0;
 static int       g_os_picker_sel    = 0; /* always points to a non-header row */
 static int       g_os_picker_scroll = 0;
 
 /* Performance-tier exceeded warning modal state */
-static int     g_os_warn_open = 0;
-static int     g_os_warn_sel  = 0; /* 0 = Boost & Enable, 1 = Enable Anyway (Keep Tier), 2 = Cancel */
-static OsAlgo  g_os_warn_algo = OS_ALGO_OFF;
-static CpuMode g_os_warn_want_cpu = CPU_MODE_DEFAULT;
-static EcoMode g_os_warn_want_eco = ECO_MODE_BALANCED;
-static int     g_os_warn_need_cpu = 0;
-static int     g_os_warn_need_eco = 0;
+static int       g_os_warn_open     = 0;
+static int       g_os_warn_sel      = 0; /* 0 = Boost & Enable, 1 = Keep Tier, 2 = Cancel */
+static OsOutMode g_os_warn_out      = OS_OUT_OFF;
+static OsFilter  g_os_warn_flt      = OS_FLT_SOXR_LIN;
+static CpuMode   g_os_warn_want_cpu = CPU_MODE_DEFAULT;
+static EcoMode   g_os_warn_want_eco = ECO_MODE_BALANCED;
+static int       g_os_warn_need_cpu = 0;
+static int       g_os_warn_need_eco = 0;
 
 /* OptPopup tags for SCR_HW multi-option rows */
 enum {
@@ -83,28 +87,28 @@ static int cpu_mode_effective_mhz(CpuMode m) {
     }
 }
 
-/* Returns 1 if selected algorithm exceeds current bright-screen CPU or screen-off Eco tier. */
-static int os_check_tier_deficit(OsAlgo algo, CpuMode *out_cpu, EcoMode *out_eco,
+/* Returns 1 if selected (out_mode, filter) combo exceeds current CPU or screen-off Eco tier. */
+static int os_check_tier_deficit(OsOutMode out_mode, OsFilter filter,
+                                 CpuMode *out_cpu, EcoMode *out_eco,
                                  int *need_cpu_out, int *need_eco_out) {
-    const OsAlgoMeta *m = os_algo_meta(algo);
+    int min_mhz = 0, rec_cpu = 0, max_eco = 3;
+    os_combo_power_req(out_mode, filter, &min_mhz, &rec_cpu, &max_eco);
+
     CpuMode cur_cpu = platform_cpu_get_mode();
     EcoMode cur_eco = platform_eco_get_mode();
     CpuMode want_cpu = cur_cpu;
     EcoMode want_eco = cur_eco;
     int need_cpu = 0, need_eco = 0;
 
-    if (algo != OS_ALGO_OFF && m->min_cpu_mhz > 0) {
-        int eff_mhz = cpu_mode_effective_mhz(cur_cpu);
-        if (eff_mhz < m->min_cpu_mhz) {
-            CpuMode rec = (CpuMode)m->rec_cpu_mode;
-            if ((int)rec >= 0 && rec < CPU_MODE_COUNT) {
-                want_cpu = rec;
+    if (out_mode != OS_OUT_OFF && min_mhz > 0) {
+        if (cpu_mode_effective_mhz(cur_cpu) < min_mhz) {
+            if (rec_cpu >= 0 && rec_cpu < CPU_MODE_COUNT) {
+                want_cpu = (CpuMode)rec_cpu;
                 need_cpu = 1;
             }
         }
-        /* Lower EcoMode enum = higher screen-off performance (0=Off, 1=816M·4C, 2=600M·3C, 3=408M·2C) */
-        if ((int)cur_eco > m->max_eco_mode) {
-            want_eco = (EcoMode)m->max_eco_mode;
+        if ((int)cur_eco > max_eco) {
+            want_eco = (EcoMode)max_eco;
             need_eco = 1;
         }
     }
@@ -116,16 +120,21 @@ static int os_check_tier_deficit(OsAlgo algo, CpuMode *out_cpu, EcoMode *out_eco
     return (need_cpu || need_eco) ? 1 : 0;
 }
 
-static SDL_Color tier_accent_color(OsTier tier) {
-    switch (tier) {
-    case OS_TIER_PCM_FAST:  return ACCENT;
-    case OS_TIER_PCM_ULTRA: return COL_BLUE;
-    case OS_TIER_DSD:       return COL_PURP;
-    default:                return GRAY;
+static SDL_Color out_accent_color(OsOutMode mode) {
+    if (mode == OS_OUT_OFF) return GRAY;
+    return os_out_meta(mode)->is_dsd ? COL_PURP : ACCENT;
+}
+
+static SDL_Color filter_group_color(OsFilterGroup grp) {
+    switch (grp) {
+    case OS_FGRP_CHAR:       return COL_WARN;
+    case OS_FGRP_REF:        return COL_BLUE;
+    case OS_FGRP_DSD_BYPASS: return COL_PURP;
+    default:                 return GRAY;
     }
 }
 
-/* ---- Categorized Filter Picker Helpers ---- */
+/* ---- Unified Picker Modal Helpers ---- */
 
 #define PICKER_VISIBLE_ROWS 8
 
@@ -134,7 +143,6 @@ static void picker_ensure_visible(void) {
         g_os_picker_scroll = 0;
         return;
     }
-    /* Keep the group header immediately above the first item of a tier visible too */
     int want_top = g_os_picker_sel;
     if (want_top > 0 && g_os_picker_rows[want_top - 1].is_header) {
         want_top--;
@@ -149,35 +157,73 @@ static void picker_ensure_visible(void) {
     if (g_os_picker_scroll > max_sc) g_os_picker_scroll = max_sc;
 }
 
-static void picker_open_for_current(void) {
+static void picker_open_output_engine(void) {
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
+    g_os_picker_kind = 0;
     g_os_picker_nrows = 0;
     int cur_row = -1;
-    for (int t = 0; t < OS_TIER_COUNT; t++) {
+
+    /* Group 0: Native / PCM */
+    g_os_picker_rows[g_os_picker_nrows++] = (PickerRow){ 1, 0, 0 };
+    for (int m = 0; m < OS_OUT_COUNT; m++) {
+        if (os_out_meta((OsOutMode)m)->is_dsd) continue;
+        if (g_os_picker_nrows < PICKER_MAX_ROWS) {
+            if ((OsOutMode)m == g_os_out_mode) cur_row = g_os_picker_nrows;
+            g_os_picker_rows[g_os_picker_nrows++] = (PickerRow){ 0, 0, m };
+        }
+    }
+    /* Group 1: 1-bit DSD Modulators */
+    g_os_picker_rows[g_os_picker_nrows++] = (PickerRow){ 1, 1, 0 };
+    for (int m = 0; m < OS_OUT_COUNT; m++) {
+        if (!os_out_meta((OsOutMode)m)->is_dsd) continue;
+        if (!os_out_available_for_dac((OsOutMode)m, ust.dac_fmt_mask, ust.max_native_dsd_osr)) continue;
+        if (g_os_picker_nrows < PICKER_MAX_ROWS) {
+            if ((OsOutMode)m == g_os_out_mode) cur_row = g_os_picker_nrows;
+            g_os_picker_rows[g_os_picker_nrows++] = (PickerRow){ 0, 1, m };
+        }
+    }
+    if (cur_row < 0) {
+        for (int i = 0; i < g_os_picker_nrows; i++) {
+            if (!g_os_picker_rows[i].is_header) { cur_row = i; break; }
+        }
+    }
+    g_os_picker_sel = cur_row;
+    g_os_picker_scroll = 0;
+    picker_ensure_visible();
+    g_os_picker_open = 1;
+}
+
+static void picker_open_prefilter(void) {
+    g_os_picker_kind = 1;
+    g_os_picker_nrows = 0;
+    int cur_row = -1;
+    OsOutMode eff_out = (g_os_out_mode == OS_OUT_OFF) ? OS_OUT_PCM : g_os_out_mode;
+    OsFilter cur_flt = os_normalize_filter_for_out(g_os_filter, eff_out);
+
+    for (int g = 0; g < OS_FGRP_COUNT; g++) {
         int has_any = 0;
-        for (int a = 0; a < OS_ALGO_COUNT; a++) {
-            if (os_algo_meta((OsAlgo)a)->tier == (OsTier)t &&
-                os_algo_available_for_dac((OsAlgo)a, ust.dac_fmt_mask, ust.max_native_dsd_osr)) {
+        for (int f = 0; f < OS_FLT_COUNT; f++) {
+            if (os_filter_meta((OsFilter)f)->group == (OsFilterGroup)g &&
+                os_filter_available_for_out((OsFilter)f, eff_out)) {
                 has_any = 1;
                 break;
             }
         }
         if (!has_any) continue;
         if (g_os_picker_nrows < PICKER_MAX_ROWS) {
-            g_os_picker_rows[g_os_picker_nrows++] = (PickerRow){ 1, (OsTier)t, OS_ALGO_OFF };
+            g_os_picker_rows[g_os_picker_nrows++] = (PickerRow){ 1, g, 0 };
         }
-        for (int a = 0; a < OS_ALGO_COUNT; a++) {
-            if (os_algo_meta((OsAlgo)a)->tier != (OsTier)t) continue;
-            if (!os_algo_available_for_dac((OsAlgo)a, ust.dac_fmt_mask, ust.max_native_dsd_osr)) continue;
+        for (int f = 0; f < OS_FLT_COUNT; f++) {
+            if (os_filter_meta((OsFilter)f)->group != (OsFilterGroup)g) continue;
+            if (!os_filter_available_for_out((OsFilter)f, eff_out)) continue;
             if (g_os_picker_nrows < PICKER_MAX_ROWS) {
-                if ((OsAlgo)a == g_os_algo) cur_row = g_os_picker_nrows;
-                g_os_picker_rows[g_os_picker_nrows++] = (PickerRow){ 0, (OsTier)t, (OsAlgo)a };
+                if ((OsFilter)f == cur_flt) cur_row = g_os_picker_nrows;
+                g_os_picker_rows[g_os_picker_nrows++] = (PickerRow){ 0, g, f };
             }
         }
     }
     if (cur_row < 0) {
-        cur_row = 0;
         for (int i = 0; i < g_os_picker_nrows; i++) {
             if (!g_os_picker_rows[i].is_header) { cur_row = i; break; }
         }
@@ -201,13 +247,14 @@ static void picker_move(int dir) {
     }
 }
 
-static void picker_jump_tier(int dir) {
+static void picker_jump_group(int dir) {
     if (g_os_picker_nrows <= 0) return;
-    OsTier cur_t = g_os_picker_rows[g_os_picker_sel].tier;
-    for (int step = 1; step <= OS_TIER_COUNT; step++) {
-        OsTier want_t = (OsTier)(((int)cur_t + dir * step + OS_TIER_COUNT * 2) % OS_TIER_COUNT);
+    int max_grp = (g_os_picker_kind == 0) ? 2 : OS_FGRP_COUNT;
+    int cur_g = g_os_picker_rows[g_os_picker_sel].group;
+    for (int step = 1; step <= max_grp; step++) {
+        int want_g = (cur_g + dir * step + max_grp * 2) % max_grp;
         for (int i = 0; i < g_os_picker_nrows; i++) {
-            if (!g_os_picker_rows[i].is_header && g_os_picker_rows[i].tier == want_t) {
+            if (!g_os_picker_rows[i].is_header && g_os_picker_rows[i].group == want_g) {
                 g_os_picker_sel = i;
                 picker_ensure_visible();
                 return;
@@ -216,14 +263,20 @@ static void picker_jump_tier(int dir) {
     }
 }
 
-static void apply_oversample_algo_now(OsAlgo algo) {
-    g_os_algo = algo;
+static void apply_oversample_combo_now(OsOutMode out_mode, OsFilter filter) {
+    g_os_out_mode = out_mode;
+    g_os_filter = os_normalize_filter_for_out(filter, out_mode);
     settings_save();
     apply_usb_audio_route(0);
-    const OsAlgoMeta *m = os_algo_meta(algo);
-    char msg[120];
-    snprintf(msg, sizeof(msg), TR("超采样: %s", "Oversampling: %s"),
-             g_ui_lang == LANG_ZH ? m->name_zh : m->name_en);
+
+    char msg[128];
+    if (out_mode == OS_OUT_OFF) {
+        snprintf(msg, sizeof(msg), "%s", TR("超采样: 关闭 (原生直通)", "Oversampling: Off (Bit-Exact)"));
+    } else {
+        char cb[48];
+        os_combo_badge(g_os_out_mode, g_os_filter, cb, sizeof(cb));
+        snprintf(msg, sizeof(msg), TR("超采样已切换: %s", "Oversampling: %s"), cb);
+    }
     ui_toast(msg);
 }
 
@@ -288,15 +341,16 @@ static void draw_tab_power(int cr, int cg, int cb, int sr_, int sg_, int sb_, in
     } else {
         snprintf(st1, sizeof(st1), TR("SoC 实时状态: %s", "SoC Live: %s"), cs);
     }
-    const OsAlgoMeta *om = os_algo_meta(g_os_algo);
-    int def = os_check_tier_deficit(g_os_algo, NULL, NULL, NULL, NULL);
+    char cbadge[48];
+    os_combo_badge(g_os_out_mode, g_os_filter, cbadge, sizeof(cbadge));
+    int def = os_check_tier_deficit(g_os_out_mode, g_os_filter, NULL, NULL, NULL, NULL);
     snprintf(st2, sizeof(st2), TR("当前超采样: %s · 息屏: %s%s",
                                   "Oversampling: %s · Eco: %s%s"),
-             g_ui_lang == LANG_ZH ? om->name_zh : om->name_en,
+             cbadge[0] ? cbadge : TR("关闭 (原生直通)", "Off (Bit-Exact)"),
              platform_eco_mode_label(platform_eco_get_mode()),
              def ? TR("  [⚠ 低于推荐档位]", "  [⚠ Below Rec Tier]") : "");
     draw_text(F_S, st1, S(48), S(132), W - S(96), 0, WHITE);
-    draw_text(F_S, st2, S(48), S(162), W - S(96), 0, def ? COL_WARN : (g_os_algo != OS_ALGO_OFF ? ACCENT : GRAY));
+    draw_text(F_S, st2, S(48), S(162), W - S(96), 0, def ? COL_WARN : (g_os_out_mode != OS_OUT_OFF ? ACCENT : GRAY));
 
     const char *names[7] = {
         TR("暗夜护眼模式", "Dim Night Mode"),
@@ -345,39 +399,42 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
     engine_get_audio_info(&ainfo);
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
-    const OsAlgoMeta *m = os_algo_meta(g_os_algo);
 
-    /* Live Oversampling Pipeline Card (y = 122..224) */
-    int deficit = os_check_tier_deficit(g_os_algo, NULL, NULL, NULL, NULL);
-    fill_round(S(28), S(122), W - S(56), S(102), S(12), cr, cg, cb, 255);
-    draw_round_outline(S(28), S(122), W - S(56), S(102), S(12), S(2),
-                       deficit ? COL_WARN.r : (g_os_algo != OS_ALGO_OFF ? ar : 90),
-                       deficit ? COL_WARN.g : (g_os_algo != OS_ALGO_OFF ? ag : 95),
-                       deficit ? COL_WARN.b : (g_os_algo != OS_ALGO_OFF ? ab : 110), 220);
+    OsFilter eff_flt = os_normalize_filter_for_out(g_os_filter, g_os_out_mode);
+    const OsOutMeta *om = os_out_meta(g_os_out_mode);
+    const OsFilterMeta *fm = os_filter_meta(eff_flt);
+
+    int min_mhz = 0, rec_cpu = 0, max_eco = 3;
+    os_combo_power_req(g_os_out_mode, eff_flt, &min_mhz, &rec_cpu, &max_eco);
+    int deficit = os_check_tier_deficit(g_os_out_mode, eff_flt, NULL, NULL, NULL, NULL);
+
+    /* Live Oversampling Pipeline Card (y = 120..216, h = 96) */
+    fill_round(S(28), S(120), W - S(56), S(96), S(12), cr, cg, cb, 255);
+    draw_round_outline(S(28), S(120), W - S(56), S(96), S(12), S(2),
+                       deficit ? COL_WARN.r : (g_os_out_mode != OS_OUT_OFF ? ar : 90),
+                       deficit ? COL_WARN.g : (g_os_out_mode != OS_OUT_OFF ? ag : 95),
+                       deficit ? COL_WARN.b : (g_os_out_mode != OS_OUT_OFF ? ab : 110), 220);
 
     char l1[200], l2[200], l3[200];
     if (ainfo.using_usb && ainfo.playing_valid) {
-        char sr_in[24], sr_out[24];
+        char sr_in[24], sr_out[24], cb_live[48];
         fmt_rate_khz(ainfo.src_sample_rate, sr_in, sizeof(sr_in));
         fmt_rate_khz(ainfo.sample_rate, sr_out, sizeof(sr_out));
+        os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb_live, sizeof(cb_live));
         if (ainfo.os_is_native_dsd) {
-            const char *dsd_tag = (ainfo.os_factor >= 256) ? "DSD256"
-                                : (ainfo.os_factor >= 128) ? "DSD128" : "DSD64";
             snprintf(l1, sizeof(l1), TR("实时链路: %s %s  \xE2\x86\x92  Native %s (%s hw 直驱)",
-                                        "Live Chain: %s %s  \xE2\x86\x92  Native %s (%s hw direct)"),
-                     ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, dsd_tag, sr_out);
+                                        "Live Chain: %s %s  \xE2\x86\x92  Native %s (%s hw)"),
+                     ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, cb_live, sr_out);
         } else if (ainfo.os_is_dop) {
             snprintf(l1, sizeof(l1), TR("实时链路: %s %s  \xE2\x86\x92  DoP %s (%s %d-bit%s)",
                                         "Live Chain: %s %s  \xE2\x86\x92  DoP %s (%s %d-bit%s)"),
-                     ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in,
-                     ainfo.os_factor == 128 ? "DSD128" : "DSD64", sr_out,
+                     ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, cb_live, sr_out,
                      ainfo.hw_bit_depth, ainfo.direct_hw ? " hw" : "");
-        } else if (ainfo.os_algo != OS_ALGO_OFF && ainfo.os_factor > 1) {
-            const OsAlgoMeta *am = os_algo_meta(ainfo.os_algo);
+        } else if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
             snprintf(l1, sizeof(l1), TR("实时链路: %s %s  \xE2\x86\x92  %s (%dx %s · %d-bit%s)",
                                         "Live Chain: %s %s  \xE2\x86\x92  %s (%dx %s · %d-bit%s)"),
                      ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, sr_out,
-                     ainfo.os_factor, am->short_badge, ainfo.hw_bit_depth,
+                     ainfo.os_factor, cb_live, ainfo.hw_bit_depth,
                      ainfo.direct_hw ? " hw" : "");
         } else {
             snprintf(l1, sizeof(l1), TR("实时链路: %s %s  \xE2\x86\x92  %s 原生直通 (%d-bit%s)",
@@ -395,121 +452,154 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
     }
 
     if (ust.connected && ust.max_native_dsd_osr > 0) {
-        snprintf(l2, sizeof(l2), TR("性能: 亮屏 %s · 息屏 %s · 小尾巴支持 Native DSD%d",
+        snprintf(l2, sizeof(l2), TR("性能: 亮屏 %s · 息屏 %s · DAC 原生 DSD%d",
                                     "Power: CPU %s · Eco %s · DAC Native DSD%d"),
                  platform_cpu_mode_label(platform_cpu_get_mode()),
                  platform_eco_mode_label(platform_eco_get_mode()),
                  ust.max_native_dsd_osr);
     } else {
-        snprintf(l2, sizeof(l2), TR("当前性能: 亮屏 %s · 息屏 %s · 小尾巴 DSD: DoP",
+        snprintf(l2, sizeof(l2), TR("当前性能: 亮屏 %s · 息屏 %s · DAC DSD: DoP",
                                     "Current Power: CPU %s · Eco %s · DAC DSD: DoP"),
                  platform_cpu_mode_label(platform_cpu_get_mode()),
                  platform_eco_mode_label(platform_eco_get_mode()));
     }
 
-    if (m->is_dsd && ust.sw_vol_fallback && ust.max_native_dsd_osr < m->dsd_osr) {
+    if (om->is_dsd && ust.sw_vol_fallback && ust.max_native_dsd_osr < om->dsd_osr) {
         snprintf(l3, sizeof(l3), "%s", TR("⚠ 当前 DAC 为软件音量模式，已自动回退 PCM 以保护 DoP 信号",
                                           "⚠ SW volume DAC detected; DoP auto-falls back to PCM"));
-    } else if (m->is_dsd && !ainfo.os_is_native_dsd && ainfo.using_usb && ainfo.hw_bit_depth > 0 && ainfo.hw_bit_depth < 24) {
+    } else if (om->is_dsd && !ainfo.os_is_native_dsd && ainfo.using_usb && ainfo.hw_bit_depth > 0 && ainfo.hw_bit_depth < 24) {
         snprintf(l3, sizeof(l3), "%s", TR("⚠ DAC 实际硬件位深不足 24-bit，已安全拦截 DoP 输出",
                                           "⚠ DAC hardware <24-bit; DoP safely blocked"));
     } else if (deficit) {
-        snprintf(l3, sizeof(l3), TR("⚠ 实测建议 >= %d MHz / 息屏 <= %s，按下方提升档位防爆音",
-                                    "⚠ Verified min >= %d MHz / Eco <= %s to avoid dropouts"),
-                 m->min_cpu_mhz, platform_eco_mode_label((EcoMode)m->max_eco_mode));
-    } else if (m->min_cpu_mhz > 0) {
-        snprintf(l3, sizeof(l3), TR("档位状态: 满足实测最低算力 (>= %d MHz · 息屏 <= %s)",
-                                    "Compute Margin: OK (Verified >= %d MHz · Eco <= %s)"),
-                 m->min_cpu_mhz, platform_eco_mode_label((EcoMode)m->max_eco_mode));
-    } else if (g_os_algo != OS_ALGO_OFF) {
-        snprintf(l3, sizeof(l3), "%s", TR("档位状态: 实测 408M·2C 极省全兼容，任意频率/息屏档位零爆音",
-                                          "Compute Margin: Verified 408M·2C Eco OK — unrestricted"));
+        snprintf(l3, sizeof(l3), TR("⚠ 当前组合建议 >= %d MHz / 息屏 <= %s，按下方提升防爆音",
+                                    "⚠ Combo recommends >= %d MHz / Eco <= %s to avoid dropouts"),
+                 min_mhz, platform_eco_mode_label((EcoMode)max_eco));
+    } else if (min_mhz > 0) {
+        snprintf(l3, sizeof(l3), TR("档位状态: 满足当前组合算力要求 (>= %d MHz · 息屏 <= %s)",
+                                    "Compute Margin: OK (>= %d MHz · Eco <= %s)"),
+                 min_mhz, platform_eco_mode_label((EcoMode)max_eco));
+    } else if (g_os_out_mode != OS_OUT_OFF) {
+        snprintf(l3, sizeof(l3), "%s", TR("档位状态: 轻载高精组合，408M·2C 极省全兼容零爆音",
+                                          "Compute Margin: Low-load combo — 408M·2C Eco OK"));
     } else {
-        snprintf(l3, sizeof(l3), "%s", TR("档位状态: 原生直通模式，零额外算力开销",
-                                          "Compute Margin: Native bit-exact — zero CPU overhead"));
+        snprintf(l3, sizeof(l3), "%s", TR("档位状态: 100% 绕过 DSP 原生直通，零额外算力开销",
+                                          "Compute Margin: 100% DSP Bypass — zero CPU overhead"));
     }
 
-    draw_text(F_M, l1, S(48), S(130), W - S(96), 0, (ainfo.os_is_dop || ainfo.os_is_native_dsd) ? COL_PURP : (ainfo.using_usb ? ACCENT : GRAY));
-    draw_text(F_S, l2, S(48), S(166), W - S(96), 0, WHITE);
-    draw_text(F_S, l3, S(48), S(192), W - S(96), 0, (deficit || (m->is_dsd && ust.sw_vol_fallback)) ? COL_WARN : GRAY);
+    draw_text(F_M, l1, S(48), S(127), W - S(96), 0, (ainfo.os_is_dop || ainfo.os_is_native_dsd) ? COL_PURP : (ainfo.using_usb ? ACCENT : GRAY));
+    draw_text(F_S, l2, S(48), S(161), W - S(96), 0, WHITE);
+    draw_text(F_S, l3, S(48), S(186), W - S(96), 0, (deficit || (om->is_dsd && ust.sw_vol_fallback)) ? COL_WARN : GRAY);
 
-    /* 4 Configurable Rows (y = 234..494) */
-    const char *names[4] = {
-        TR("超采样滤波算法 (按 A 列表选择)", "Oversampling Filter (A: List)"),
-        m->is_dsd ? TR("DSD 传输模式 (原生 / DoP)", "DSD Transport Mode (Native / DoP)")
-                  : TR("PCM 目标超采样倍率", "PCM Target Multiplier"),
+    /* 5 HQPlayer-Style Decoupled Rows (y = 224..490, h = 48, step = 54) */
+    const char *names[5] = {
+        TR("输出引擎 (PCM / DSD · A选)", "Output Engine (PCM / DSD)"),
+        TR("前置滤波器 (风格 · A列表)", "Pre-Filter (Style · A List)"),
+        om->is_dsd ? TR("DSD 传输模式 (原生 / DoP)", "DSD Transport (Native / DoP)")
+                   : TR("PCM 目标超采样倍率", "PCM Target Multiplier"),
         TR("ISP 样本间防削波裕量", "ISP Clipping Headroom"),
-        TR("当前算法算力要求与调频", "CPU & Eco Tier Status")
+        TR("当前组合算力要求与调频", "Combo CPU & Eco Status")
     };
-    char vals[4][128];
-    snprintf(vals[0], sizeof(vals[0]), "[%s] %s  \xE2\x80\xBA",
-             g_ui_lang == LANG_ZH ? m->tier_zh : m->tier_en,
-             g_ui_lang == LANG_ZH ? m->name_zh : m->name_en);
-    if (m->is_dsd) {
+
+    char vals[5][128];
+    snprintf(vals[0], sizeof(vals[0]), "%s  \xE2\x80\xBA",
+             g_ui_lang == LANG_ZH ? om->name_zh : om->name_en);
+
+    if (g_os_out_mode == OS_OUT_OFF) {
+        snprintf(vals[1], sizeof(vals[1]), "%s  \xE2\x80\xBA",
+                 TR("已绕过 (开启引擎后生效)", "Bypassed (Enable Engine)"));
+    } else {
+        const char *gbadge = (fm->group == OS_FGRP_CHAR) ? TR("风格", "Style")
+                           : (fm->group == OS_FGRP_DSD_BYPASS) ? TR("直连", "Direct")
+                           : TR("透明", "Ref");
+        snprintf(vals[1], sizeof(vals[1]), "[%s] %s  \xE2\x80\xBA",
+                 gbadge, g_ui_lang == LANG_ZH ? fm->name_zh : fm->name_en);
+    }
+
+    if (om->is_dsd) {
         int is_usbraw = ((ust.dac_fmt_mask & USBLINK_FMT_DSD_USBRAW) != 0u);
-        int dac_has_nat = (ust.max_native_dsd_osr >= m->dsd_osr);
-        if (m->requires_native) {
-            snprintf(vals[1], sizeof(vals[1]),
-                     is_usbraw ? TR("原生 Native DSD%d (USB 直通 · 必选)", "Native DSD%d (USB Raw · Required)")
-                               : TR("原生 Native DSD%d (hw 直驱 · 必选)", "Native DSD%d (hw · Required)"),
-                     m->dsd_osr);
+        int dac_has_nat = (ust.max_native_dsd_osr >= om->dsd_osr);
+        if (om->requires_native) {
+            snprintf(vals[2], sizeof(vals[2]),
+                     is_usbraw ? TR("原生 Native DSD%d (USB 直通 · 必选)", "Native DSD%d (USB Raw · Req)")
+                               : TR("原生 Native DSD%d (hw 直驱 · 必选)", "Native DSD%d (hw · Req)"),
+                     om->dsd_osr);
         } else if (dac_has_nat) {
             if (g_os_dsd_mode == OS_DSD_MODE_DOP) {
-                snprintf(vals[1], sizeof(vals[1]), TR("DoP v1.1 (DSD%d · ALSA)  \xE2\x80\xBA", "DoP v1.1 (DSD%d · ALSA)  \xE2\x80\xBA"),
-                         m->dsd_osr);
+                snprintf(vals[2], sizeof(vals[2]), TR("DoP v1.1 (DSD%d · ALSA)  \xE2\x80\xBA", "DoP v1.1 (DSD%d · ALSA)  \xE2\x80\xBA"),
+                         om->dsd_osr);
             } else {
-                snprintf(vals[1], sizeof(vals[1]),
+                snprintf(vals[2], sizeof(vals[2]),
                          is_usbraw ? TR("原生 Native DSD%d (USB 直通)  \xE2\x80\xBA", "Native DSD%d (USB Raw)  \xE2\x80\xBA")
                                    : TR("原生 Native DSD%d (hw 直驱)  \xE2\x80\xBA", "Native DSD%d (hw Direct)  \xE2\x80\xBA"),
-                         m->dsd_osr);
+                         om->dsd_osr);
             }
         } else {
-            snprintf(vals[1], sizeof(vals[1]), "%s", TR("DoP v1.1 (当前 DAC 无原生 DSD)", "DoP v1.1 (No Native DSD)"));
+            snprintf(vals[2], sizeof(vals[2]), "%s", TR("DoP v1.1 (当前 DAC 无原生 DSD)", "DoP v1.1 (No Native DSD)"));
         }
-        snprintf(vals[2], sizeof(vals[2]), "%s", TR("固定 SACD -6.0 dB (SDM安全)", "Fixed SACD -6.0 dB"));
-    } else if (g_os_algo == OS_ALGO_OFF) {
-        snprintf(vals[1], sizeof(vals[1]), "%s", TR("原生 1x (未开启)", "Native 1x (Off)"));
-        snprintf(vals[2], sizeof(vals[2]), "%s  \xE2\x80\xBA",
+        if (fm->dsd_extra_gain < 0.99) {
+            snprintf(vals[3], sizeof(vals[3]), "%s", TR("SACD -6dB + 防镜像过载保护", "SACD -6dB + Anti-Overload"));
+        } else {
+            snprintf(vals[3], sizeof(vals[3]), "%s", TR("固定 SACD -6.0 dB (SDM 安全)", "Fixed SACD -6.0 dB"));
+        }
+    } else if (g_os_out_mode == OS_OUT_OFF) {
+        snprintf(vals[2], sizeof(vals[2]), "%s", TR("原生 1x (未开启)", "Native 1x (Off)"));
+        snprintf(vals[3], sizeof(vals[3]), "%s  \xE2\x80\xBA",
                  os_headroom_label((OsHeadroomMode)g_os_headroom, g_ui_lang == LANG_ZH));
     } else {
-        snprintf(vals[1], sizeof(vals[1]), "%s  \xE2\x80\xBA", os_mult_label(g_os_mult, g_ui_lang == LANG_ZH));
-        snprintf(vals[2], sizeof(vals[2]), "%s  \xE2\x80\xBA",
+        snprintf(vals[2], sizeof(vals[2]), "%s  \xE2\x80\xBA", os_mult_label(g_os_mult, g_ui_lang == LANG_ZH));
+        snprintf(vals[3], sizeof(vals[3]), "%s  \xE2\x80\xBA",
                  os_headroom_label((OsHeadroomMode)g_os_headroom, g_ui_lang == LANG_ZH));
     }
-    snprintf(vals[3], sizeof(vals[3]), "%s",
+
+    snprintf(vals[4], sizeof(vals[4]), "%s",
              deficit ? TR("按 A 一键提升至推荐档位 \xE2\x80\xBA", "Press A to Boost CPU/Eco \xE2\x80\xBA")
                      : TR("按 A 前往「电源与性能」细调 \xE2\x80\xBA", "Press A for Power & CPU \xE2\x80\xBA"));
 
-    int accent[4] = {
-        g_os_algo != OS_ALGO_OFF,
-        g_os_algo != OS_ALGO_OFF,
-        g_os_headroom != 0,
-        deficit
-    };
-    int fh = fonts[F_M] ? TTF_FontHeight(fonts[F_M]) : S(30);
-    for (int i = 0; i < 4; i++) {
-        int ry = S(234) + i * S(66);
+    int fh = fonts[F_M] ? TTF_FontHeight(fonts[F_M]) : S(26);
+    for (int i = 0; i < 5; i++) {
+        int ry = S(224) + i * S(54);
         int sel = (i == g_hw_sel[HW_TAB_OS]);
-        draw_card_box(S(28), ry, W - S(56), S(56), S(10), sel,
+        draw_card_box(S(28), ry, W - S(56), S(48), S(10), sel,
                       sel ? sr_ : cr, sel ? sg_ : cg, sel ? sb_ : cb, ar, ag, ab);
-        draw_text(F_M, names[i], S(52), ry + (S(56) - fh) / 2, S(410), 0, sel ? WHITE : GRAY);
-        SDL_Color vc = sel ? WHITE
-                           : ((i == 3 && deficit) ? COL_WARN
-                              : (accent[i] ? (i == 0 ? tier_accent_color(m->tier) : ACCENT) : DIM));
-        draw_text(F_M, vals[i], W - S(52), ry + (S(56) - fh) / 2, S(500), 2, vc);
+        draw_text(F_M, names[i], S(50), ry + (S(48) - fh) / 2, S(380), 0, sel ? WHITE : GRAY);
+
+        SDL_Color vc = sel ? WHITE : DIM;
+        if (!sel) {
+            if (i == 0 && g_os_out_mode != OS_OUT_OFF) vc = out_accent_color(g_os_out_mode);
+            else if (i == 1 && g_os_out_mode != OS_OUT_OFF) vc = filter_group_color(fm->group);
+            else if (i == 2 && g_os_out_mode != OS_OUT_OFF) vc = ACCENT;
+            else if (i == 3 && (g_os_headroom != 0 || om->is_dsd)) vc = ACCENT;
+            else if (i == 4 && deficit) vc = COL_WARN;
+        }
+        draw_text(F_M, vals[i], W - S(50), ry + (S(48) - fh) / 2, S(530), 2, vc);
     }
 
-    /* Bottom Algorithm Tech Spec Card (y = 504..692) */
-    fill_round(S(28), S(504), W - S(56), S(186), S(12), cr, cg, cb, 235);
-    draw_round_outline(S(28), S(504), W - S(56), S(186), S(12), 1, 70, 78, 96, 180);
-    char hdr[160];
-    snprintf(hdr, sizeof(hdr), TR("算法规格 · %s (%s)", "Algorithm Spec · %s (%s)"),
-             g_ui_lang == LANG_ZH ? m->name_zh : m->name_en,
-             g_ui_lang == LANG_ZH ? m->tier_zh : m->tier_en);
-    draw_text(F_M, hdr, S(48), S(518), W - S(96), 0, tier_accent_color(m->tier));
-    draw_text(F_S, g_ui_lang == LANG_ZH ? m->spec_zh : m->spec_en, S(48), S(558), W - S(96), 0, WHITE);
-    draw_text_wrap(F_S, g_ui_lang == LANG_ZH ? m->desc_zh : m->desc_en,
-                   S(48), S(594), W - S(96), S(88), GRAY);
+    /* Bottom Objective Spec & Listening Impression Card (y = 498..690, h = 192) */
+    int show_engine_card = (g_hw_sel[HW_TAB_OS] == 0 || g_os_out_mode == OS_OUT_OFF);
+    SDL_Color ccol = show_engine_card ? out_accent_color(g_os_out_mode) : filter_group_color(fm->group);
+    fill_round(S(28), S(498), W - S(56), S(192), S(12), cr, cg, cb, 238);
+    draw_round_outline(S(28), S(498), W - S(56), S(192), S(12), 1, ccol.r, ccol.g, ccol.b, 195);
+
+    char hdr[180];
+    const char *spec_s;
+    const char *desc_s;
+    if (show_engine_card) {
+        snprintf(hdr, sizeof(hdr), TR("输出引擎 · %s", "Output Engine · %s"),
+                 g_ui_lang == LANG_ZH ? om->name_zh : om->name_en);
+        spec_s = g_ui_lang == LANG_ZH ? om->spec_zh : om->spec_en;
+        desc_s = g_ui_lang == LANG_ZH ? om->desc_zh : om->desc_en;
+    } else {
+        const char *glabel = (fm->group == OS_FGRP_CHAR) ? TR("鲜明风格", "Character")
+                           : (fm->group == OS_FGRP_DSD_BYPASS) ? TR("DSD 直连", "DSD Direct")
+                           : TR("高精透明", "Reference");
+        snprintf(hdr, sizeof(hdr), TR("前置滤波 [%s] · %s", "Pre-Filter [%s] · %s"),
+                 glabel, g_ui_lang == LANG_ZH ? fm->name_zh : fm->name_en);
+        spec_s = g_ui_lang == LANG_ZH ? fm->spec_zh : fm->spec_en;
+        desc_s = g_ui_lang == LANG_ZH ? fm->desc_zh : fm->desc_en;
+    }
+    draw_text(F_M, hdr, S(48), S(512), W - S(96), 0, ccol);
+    draw_text(F_S, spec_s, S(48), S(552), W - S(96), 0, WHITE);
+    draw_text_wrap(F_S, desc_s, S(48), S(588), W - S(96), S(94), GRAY);
 }
 
 static void draw_tab_usb(int cr, int cg, int cb, int sr_, int sg_, int sb_, int ar, int ag, int ab) {
@@ -562,11 +652,11 @@ static void draw_tab_usb(int cr, int cg, int cb, int sr_, int sg_, int sb_, int 
     }
 }
 
-/* ---- Categorized Scrollable Filter Picker Popup Modal ---- */
+/* ---- Unified Scrollable Picker Modal (Output Engine OR Pre-Filter) ---- */
 
 static void draw_os_picker_modal(int ar, int ag, int ab) {
     fill(0, 0, W, H, 0, 0, 0, 195);
-    int mw = S(900), mh = S(668), mx = (W - mw) / 2, my = (H - mh) / 2;
+    int mw = S(920), mh = S(676), mx = (W - mw) / 2, my = (H - mh) / 2;
     int mr, mg, mb, cr, cg, cb, sr_, sg_, sb_;
     theme_rgb(1, 18, 22, 30, &mr, &mg, &mb);
     cr = mr + 14 > 255 ? 255 : mr + 14;
@@ -580,19 +670,27 @@ static void draw_os_picker_modal(int ar, int ag, int ab) {
     draw_round_outline(mx, my, mw, mh, S(16), S(2), ar, ag, ab, 235);
 
     /* Modal Header */
-    draw_text(F_L, TR("选择超采样滤波算法", "Select Oversampling Filter"),
-              mx + S(28), my + S(16), mw - S(260), 0, WHITE);
-    draw_text(F_S, TR("按性能要求分类 · L1/R1 切分组", "Grouped by CPU Tier · L1/R1 Jump"),
-              mx + mw - S(28), my + S(24), S(340), 2, GRAY);
+    if (g_os_picker_kind == 0) {
+        draw_text(F_L, TR("选择输出引擎 (Stage 2)", "Select Output Engine (Stage 2)"),
+                  mx + S(28), my + S(16), mw - S(260), 0, WHITE);
+        draw_text(F_S, TR("PCM / 1-bit DSD · L1/R1 切分组", "PCM / 1-bit DSD · L1/R1 Jump"),
+                  mx + mw - S(28), my + S(24), S(340), 2, GRAY);
+    } else {
+        draw_text(F_L, TR("选择前置滤波器 (Stage 1)", "Select Pre-Filter (Stage 1)"),
+                  mx + S(28), my + S(16), mw - S(260), 0, WHITE);
+        draw_text(F_S, TR("风格 / 透明分类 · L1/R1 切分组", "Styles / Reference · L1/R1 Jump"),
+                  mx + mw - S(28), my + S(24), S(340), 2, GRAY);
+    }
 
-    /* Scrollable Categorized List (y = my+68 .. my+460, 8 rows * 48px) */
+    /* Scrollable Categorized List (8 rows * 46px) */
     int list_x = mx + S(24);
     int list_y = my + S(66);
     int list_w = mw - S(58);
-    int row_h  = S(48);
+    int row_h  = S(46);
     int vis    = PICKER_VISIBLE_ROWS;
     int fh_m   = fonts[F_M] ? TTF_FontHeight(fonts[F_M]) : S(26);
     int fh_s   = fonts[F_S] ? TTF_FontHeight(fonts[F_S]) : S(20);
+    OsOutMode eff_out = (g_os_out_mode == OS_OUT_OFF) ? OS_OUT_PCM : g_os_out_mode;
 
     for (int vi = 0; vi < vis; vi++) {
         int ri = g_os_picker_scroll + vi;
@@ -601,39 +699,64 @@ static void draw_os_picker_modal(int ar, int ag, int ab) {
         const PickerRow *row = &g_os_picker_rows[ri];
 
         if (row->is_header) {
-            SDL_Color tc = tier_accent_color(row->tier);
-            fill_round(list_x, ry + S(8), list_w, row_h - S(12), S(6),
+            SDL_Color tc;
+            const char *gtitle;
+            if (g_os_picker_kind == 0) {
+                tc = (row->group == 1) ? COL_PURP : ACCENT;
+                gtitle = (row->group == 1)
+                    ? TR("1-bit DSD 调制引擎 · 绕过 DAC 内部 PCM 滤波", "1-bit DSD Modulators · Bypasses DAC PCM Filter")
+                    : TR("直通与 PCM 高倍超采样 · 全小尾巴通用", "Bit-Exact Bypass & PCM Oversampling");
+            } else {
+                tc = filter_group_color((OsFilterGroup)row->group);
+                gtitle = os_filter_group_label((OsFilterGroup)row->group, g_ui_lang == LANG_ZH);
+            }
+            fill_round(list_x, ry + S(7), list_w, row_h - S(11), S(6),
                        tc.r / 7 + 14, tc.g / 7 + 16, tc.b / 7 + 20, 230);
-            fill_round(list_x, ry + S(11), S(4), row_h - S(18), S(2), tc.r, tc.g, tc.b, 255);
-            draw_text(F_S, os_tier_label(row->tier, g_ui_lang == LANG_ZH),
-                      list_x + S(16), ry + S(8) + (row_h - S(12) - fh_s) / 2, list_w - S(32), 0, tc);
+            fill_round(list_x, ry + S(10), S(4), row_h - S(17), S(2), tc.r, tc.g, tc.b, 255);
+            draw_text(F_S, gtitle, list_x + S(16), ry + S(7) + (row_h - S(11) - fh_s) / 2,
+                      list_w - S(32), 0, tc);
         } else {
-            const OsAlgoMeta *am = os_algo_meta(row->algo);
             int sel = (ri == g_os_picker_sel);
-            int is_cur = (row->algo == g_os_algo);
-            int def = os_check_tier_deficit(row->algo, NULL, NULL, NULL, NULL);
-            SDL_Color tc = tier_accent_color(am->tier);
+            char title[128], req[64];
+            SDL_Color tc;
+            int is_cur = 0, def = 0;
+
+            if (g_os_picker_kind == 0) {
+                OsOutMode m = (OsOutMode)row->value;
+                const OsOutMeta *om = os_out_meta(m);
+                OsFilter f_chk = os_normalize_filter_for_out(g_os_filter, m);
+                int min_mhz = 0;
+                os_combo_power_req(m, f_chk, &min_mhz, NULL, NULL);
+                is_cur = (m == g_os_out_mode);
+                def = os_check_tier_deficit(m, f_chk, NULL, NULL, NULL, NULL);
+                tc = out_accent_color(m);
+                snprintf(title, sizeof(title), "%s%s",
+                         is_cur ? "\xE2\x9C\x93 " : "   ",
+                         g_ui_lang == LANG_ZH ? om->name_zh : om->name_en);
+                if (m == OS_OUT_OFF) snprintf(req, sizeof(req), "%s", TR("0 LSB 直通", "0 LSB Bypass"));
+                else if (min_mhz == 0) snprintf(req, sizeof(req), "%s", TR("408M 极省兼容", "408M Eco OK"));
+                else snprintf(req, sizeof(req), "%s>=%dM", def ? "\xE2\x9A\xA0 " : "", min_mhz);
+            } else {
+                OsFilter f = (OsFilter)row->value;
+                const OsFilterMeta *fm = os_filter_meta(f);
+                int min_mhz = 0;
+                os_combo_power_req(eff_out, f, &min_mhz, NULL, NULL);
+                is_cur = (f == os_normalize_filter_for_out(g_os_filter, eff_out));
+                def = os_check_tier_deficit(eff_out, f, NULL, NULL, NULL, NULL);
+                tc = filter_group_color(fm->group);
+                snprintf(title, sizeof(title), "%s%s",
+                         is_cur ? "\xE2\x9C\x93 " : "   ",
+                         g_ui_lang == LANG_ZH ? fm->name_zh : fm->name_en);
+                if (fm->cpu_pct <= 4) snprintf(req, sizeof(req), "~%d%% CPU", fm->cpu_pct);
+                else if (min_mhz == 0) snprintf(req, sizeof(req), "%d%% CPU", fm->cpu_pct);
+                else snprintf(req, sizeof(req), "%s%d%% · >=%dM", def ? "\xE2\x9A\xA0 " : "", fm->cpu_pct, min_mhz);
+            }
 
             draw_card_box(list_x, ry + S(2), list_w, row_h - S(4), S(8), sel,
                           sel ? sr_ : cr, sel ? sg_ : cg, sel ? sb_ : cb,
                           sel ? tc.r : ar, sel ? tc.g : ag, sel ? tc.b : ab);
-
-            char title[128];
-            snprintf(title, sizeof(title), "%s%s",
-                     is_cur ? "\xE2\x9C\x93 " : "   ",
-                     g_ui_lang == LANG_ZH ? am->name_zh : am->name_en);
-            draw_text(F_M, title, list_x + S(16), ry + (row_h - fh_m) / 2, S(480), 0,
+            draw_text(F_M, title, list_x + S(16), ry + (row_h - fh_m) / 2, S(540), 0,
                       sel ? WHITE : (is_cur ? tc : GRAY));
-
-            char req[64];
-            if (am->id == OS_ALGO_OFF) {
-                snprintf(req, sizeof(req), "%s", TR("零算力", "Zero CPU"));
-            } else if (am->min_cpu_mhz == 0) {
-                snprintf(req, sizeof(req), "%s", TR("408M 极省全兼容", "408M Eco OK"));
-            } else {
-                snprintf(req, sizeof(req), "%s%s %dM", def ? "\xE2\x9A\xA0 " : "",
-                         TR("实测>=", "Min>="), am->min_cpu_mhz);
-            }
             draw_text(F_S, req, list_x + list_w - S(16), ry + (row_h - fh_s) / 2, S(240), 2,
                       def ? COL_WARN : (sel ? WHITE : DIM));
         }
@@ -652,26 +775,34 @@ static void draw_os_picker_modal(int ar, int ag, int ab) {
         fill_round(sb_x, thumb_y, S(6), thumb_h, S(3), ar, ag, ab, 235);
     }
 
-    /* Bottom Highlighted Algorithm Spec & Description Preview Card */
-    const OsAlgoMeta *hm = os_algo_meta(g_os_picker_rows[g_os_picker_sel].algo);
-    SDL_Color hcol = tier_accent_color(hm->tier);
-    int py = list_y + vis * row_h + S(12);
-    int ph = my + mh - py - S(42);
+    /* Bottom Highlighted Objective Spec & Listening Impression Preview Card */
+    int py = list_y + vis * row_h + S(10);
+    int ph = my + mh - py - S(38);
+    SDL_Color hcol;
+    const char *spec_s;
+    const char *desc_s;
+    if (g_os_picker_kind == 0) {
+        OsOutMode m = (OsOutMode)g_os_picker_rows[g_os_picker_sel].value;
+        const OsOutMeta *om = os_out_meta(m);
+        hcol = out_accent_color(m);
+        spec_s = g_ui_lang == LANG_ZH ? om->spec_zh : om->spec_en;
+        desc_s = g_ui_lang == LANG_ZH ? om->desc_zh : om->desc_en;
+    } else {
+        OsFilter f = (OsFilter)g_os_picker_rows[g_os_picker_sel].value;
+        const OsFilterMeta *fm = os_filter_meta(f);
+        hcol = filter_group_color(fm->group);
+        spec_s = g_ui_lang == LANG_ZH ? fm->spec_zh : fm->spec_en;
+        desc_s = g_ui_lang == LANG_ZH ? fm->desc_zh : fm->desc_en;
+    }
+
     fill_round(mx + S(24), py, mw - S(48), ph, S(10), cr, cg, cb, 245);
     draw_round_outline(mx + S(24), py, mw - S(48), ph, S(10), 1, hcol.r, hcol.g, hcol.b, 200);
+    draw_text(F_S, spec_s, mx + S(40), py + S(14), mw - S(80), 0, hcol);
+    draw_text_wrap(F_S, desc_s, mx + S(40), py + S(48), mw - S(80), ph - S(56), WHITE);
 
-    char spec_line[220];
-    snprintf(spec_line, sizeof(spec_line), "[%s] %s",
-             g_ui_lang == LANG_ZH ? hm->tier_zh : hm->tier_en,
-             g_ui_lang == LANG_ZH ? hm->spec_zh : hm->spec_en);
-    draw_text(F_S, spec_line, mx + S(40), py + S(12), mw - S(80), 0, hcol);
-    draw_text_wrap(F_S, g_ui_lang == LANG_ZH ? hm->desc_zh : hm->desc_en,
-                   mx + S(40), py + S(44), mw - S(80), ph - S(52), WHITE);
-
-    /* Modal Footer Hint */
-    draw_text_vcenter(F_S, TR("上下 选算法   L1/R1 切算力分组   A 确认启用   B 取消",
+    draw_text_vcenter(F_S, TR("上下 选择   L1/R1 切分组   A 确认启用   B 取消",
                               "Up/Down Select   L1/R1 Jump Group   A Apply   B Cancel"),
-                      W / 2, my + mh - S(36), S(28), mw - S(48), 1, GRAY);
+                      W / 2, my + mh - S(34), S(28), mw - S(48), 1, GRAY);
 }
 
 static void draw_os_warn_modal(int ar, int ag, int ab) {
@@ -686,19 +817,19 @@ static void draw_os_warn_modal(int ar, int ag, int ab) {
     fill_round(mx, my, mw, mh, S(16), mr, mg, mb, 252);
     draw_round_outline(mx, my, mw, mh, S(16), S(2), COL_WARN.r, COL_WARN.g, COL_WARN.b, 255);
 
-    const OsAlgoMeta *m = os_algo_meta(g_os_warn_algo);
+    char cb_warn[48];
+    os_combo_badge(g_os_warn_out, g_os_warn_flt, cb_warn, sizeof(cb_warn));
     draw_text_vcenter(F_L, TR("算力档位超出提示", "CPU Tier Warning"), W / 2, my + S(14), S(48), mw - S(48), 1, COL_WARN);
 
     char body[380];
     snprintf(body, sizeof(body),
-             TR("「%s」属于%s，可能需要更高 CPU 频率或更多核心（将增加耗电与发热）。\n"
+             TR("组合「%s」需要更高 CPU 频率或更多核心（将增加耗电与发热）。\n"
                 "当前档位: 亮屏 %s · 息屏 %s\n"
                 "推荐档位: 亮屏 %s · 息屏 %s",
-                "\"%s\" (%s) needs higher CPU clock/cores (higher power & heat).\n"
+                "Combo \"%s\" needs higher CPU clock/cores (higher power & heat).\n"
                 "Current: CPU %s · Eco %s\n"
                 "Recommended: CPU %s · Eco %s"),
-             g_ui_lang == LANG_ZH ? m->name_zh : m->name_en,
-             g_ui_lang == LANG_ZH ? m->tier_zh : m->tier_en,
+             cb_warn[0] ? cb_warn : "Oversample",
              platform_cpu_mode_label(platform_cpu_get_mode()),
              platform_eco_mode_label(platform_eco_get_mode()),
              platform_cpu_mode_label(g_os_warn_want_cpu),
@@ -706,7 +837,7 @@ static void draw_os_warn_modal(int ar, int ag, int ab) {
     draw_text_wrap(F_S, body, mx + S(36), my + S(70), mw - S(72), S(124), WHITE);
 
     const char *btns[3] = {
-        TR("提升性能档位并启用算法", "Boost CPU/Eco Tier & Enable"),
+        TR("提升性能档位并启用组合", "Boost CPU/Eco Tier & Enable"),
         TR("不修改频率档位直接开启", "Enable Anyway (Keep Current Tier)"),
         TR("取消 (保持当前设置)", "Cancel (Keep Current)")
     };
@@ -745,9 +876,9 @@ void draw_hw_screen(void) {
     else if (g_hw_tab == HW_TAB_OS)    draw_tab_oversample(cr, cg, cb, sr_, sg_, sb_, ar, ag, ab);
     else                               draw_tab_usb(cr, cg, cb, sr_, sg_, sb_, ar, ag, ab);
 
-    if (g_hw_tab == HW_TAB_OS && g_hw_sel[HW_TAB_OS] == 0) {
-        draw_footer(TR("L1/R1 切标签   A 打开滤波分类列表   左右 快速切换   B 返回",
-                       "L1/R1 Tabs   A Open Filter List   Left/Right Quick Step   B Back"));
+    if (g_hw_tab == HW_TAB_OS && (g_hw_sel[HW_TAB_OS] == 0 || g_hw_sel[HW_TAB_OS] == 1)) {
+        draw_footer(TR("L1/R1 切标签   A 打开列表(含听感说明)   左右 速切   B 返回",
+                       "L1/R1 Tabs   A Open List (Specs & Sound)   Left/Right Step   B Back"));
     } else {
         draw_footer(TR("L1/R1 切标签   上下 选择   左右/A 调节   B 返回",
                        "L1/R1 Tabs   Up/Down Select   Left/Right/A Adjust   B Back"));
@@ -765,12 +896,14 @@ void draw_hw_screen(void) {
     }
 }
 
-static void trigger_algo_change(OsAlgo next) {
+static void trigger_combo_change(OsOutMode next_out, OsFilter next_flt) {
+    next_flt = os_normalize_filter_for_out(next_flt, next_out);
     CpuMode want_cpu;
     EcoMode want_eco;
     int need_cpu = 0, need_eco = 0;
-    if (os_check_tier_deficit(next, &want_cpu, &want_eco, &need_cpu, &need_eco)) {
-        g_os_warn_algo = next;
+    if (os_check_tier_deficit(next_out, next_flt, &want_cpu, &want_eco, &need_cpu, &need_eco)) {
+        g_os_warn_out = next_out;
+        g_os_warn_flt = next_flt;
         g_os_warn_want_cpu = want_cpu;
         g_os_warn_want_eco = want_eco;
         g_os_warn_need_cpu = need_cpu;
@@ -779,7 +912,7 @@ static void trigger_algo_change(OsAlgo next) {
         g_os_warn_open = 1;
         return;
     }
-    apply_oversample_algo_now(next);
+    apply_oversample_combo_now(next_out, next_flt);
 }
 
 static void apply_power_led(LedMode next) {
@@ -795,7 +928,7 @@ static void apply_power_eco(EcoMode next) {
     char msg[120];
     platform_eco_set_mode(next);
     settings_save();
-    if (os_check_tier_deficit(g_os_algo, NULL, NULL, NULL, NULL)) {
+    if (os_check_tier_deficit(g_os_out_mode, g_os_filter, NULL, NULL, NULL, NULL)) {
         ui_toast(TR("⚠ 当前息屏档位低于超采样推荐值，息屏可能爆音",
                     "⚠ Eco tier below oversampling recommendation"));
     } else {
@@ -808,7 +941,7 @@ static void apply_power_cpu(CpuMode next) {
     char msg[120];
     platform_cpu_set_mode(next);
     settings_save();
-    if (os_check_tier_deficit(g_os_algo, NULL, NULL, NULL, NULL)) {
+    if (os_check_tier_deficit(g_os_out_mode, g_os_filter, NULL, NULL, NULL, NULL)) {
         ui_toast(TR("⚠ 当前 CPU 档位低于超采样推荐值，可能掉帧",
                     "⚠ CPU tier below oversampling recommendation"));
     } else {
@@ -829,7 +962,7 @@ static void apply_os_mult(OsMult next) {
     char msg[120];
     g_os_mult = next;
     settings_save();
-    if (g_os_algo != OS_ALGO_OFF) apply_usb_audio_route(0);
+    if (g_os_out_mode == OS_OUT_PCM) apply_usb_audio_route(0);
     snprintf(msg, sizeof(msg), TR("PCM 超采样倍率: %s", "PCM Multiplier: %s"),
              os_mult_label(g_os_mult, g_ui_lang == LANG_ZH));
     ui_toast(msg);
@@ -907,7 +1040,7 @@ static void apply_os_headroom(OsHeadroomMode next) {
     char msg[120];
     g_os_headroom = (int)next;
     settings_save();
-    if (g_os_algo != OS_ALGO_OFF) apply_usb_audio_route(0);
+    if (g_os_out_mode == OS_OUT_PCM) apply_usb_audio_route(0);
     snprintf(msg, sizeof(msg), TR("ISP 防削波: %s", "ISP Headroom: %s"),
              os_headroom_label(next, g_ui_lang == LANG_ZH));
     ui_toast(msg);
@@ -917,34 +1050,49 @@ static void apply_os_dsd_mode(OsDsdMode next) {
     char msg[120];
     g_os_dsd_mode = next;
     settings_save();
-    if (os_algo_meta(g_os_algo)->is_dsd) apply_usb_audio_route(0);
+    if (os_out_meta(g_os_out_mode)->is_dsd) apply_usb_audio_route(0);
     snprintf(msg, sizeof(msg), TR("DSD 传输模式: %s", "DSD Mode: %s"),
              os_dsd_mode_label(next, g_ui_lang == LANG_ZH));
     ui_toast(msg);
 }
 
 static void step_os_item(int idx, int d, int is_a_press) {
-    const OsAlgoMeta *m = os_algo_meta(g_os_algo);
+    const OsOutMeta *om = os_out_meta(g_os_out_mode);
     switch (idx) {
-    case 0:
+    case 0: /* Output Engine */
         if (is_a_press) {
-            picker_open_for_current();
+            picker_open_output_engine();
         } else {
             UsbLinkState ust;
             usbaudio_link_get_state(&ust);
-            int cur = (int)g_os_algo;
-            for (int step = 0; step < OS_ALGO_COUNT; step++) {
-                cur = (cur + d + OS_ALGO_COUNT) % OS_ALGO_COUNT;
-                if (os_algo_available_for_dac((OsAlgo)cur, ust.dac_fmt_mask, ust.max_native_dsd_osr)) {
-                    trigger_algo_change((OsAlgo)cur);
+            int cur = (int)g_os_out_mode;
+            for (int step = 0; step < OS_OUT_COUNT; step++) {
+                cur = (cur + d + OS_OUT_COUNT) % OS_OUT_COUNT;
+                if (os_out_available_for_dac((OsOutMode)cur, ust.dac_fmt_mask, ust.max_native_dsd_osr)) {
+                    trigger_combo_change((OsOutMode)cur, g_os_filter);
                     break;
                 }
             }
         }
         break;
-    case 1:
-        if (m->is_dsd) {
-            if (m->requires_native) {
+    case 1: /* Pre-Filter */
+        if (is_a_press) {
+            picker_open_prefilter();
+        } else {
+            OsOutMode eff_out = (g_os_out_mode == OS_OUT_OFF) ? OS_OUT_PCM : g_os_out_mode;
+            int cur = (int)os_normalize_filter_for_out(g_os_filter, eff_out);
+            for (int step = 0; step < OS_FLT_COUNT; step++) {
+                cur = (cur + d + OS_FLT_COUNT) % OS_FLT_COUNT;
+                if (os_filter_available_for_out((OsFilter)cur, eff_out)) {
+                    trigger_combo_change(eff_out, (OsFilter)cur);
+                    break;
+                }
+            }
+        }
+        break;
+    case 2: /* PCM Multiplier or DSD Transport Mode */
+        if (om->is_dsd) {
+            if (om->requires_native) {
                 ui_toast(TR("DSD256 仅支持原生 Native 直通 (DoP 需 705.6kHz)", "DSD256 requires Native DSD (DoP needs 705.6k)"));
                 break;
             }
@@ -969,9 +1117,9 @@ static void step_os_item(int idx, int d, int is_a_press) {
             apply_os_mult(next);
         }
         break;
-    case 2:
-        if (m->is_dsd) {
-            ui_toast(TR("DSD 模式固定使用 SACD -6.0 dB 调制裕量", "DSD uses fixed SACD -6.0 dB"));
+    case 3: /* ISP Headroom */
+        if (om->is_dsd) {
+            ui_toast(TR("DSD 模式固定使用 SACD -6 dB 调制裕量", "DSD uses fixed SACD -6 dB headroom"));
             break;
         }
         if (is_a_press) {
@@ -984,10 +1132,10 @@ static void step_os_item(int idx, int d, int is_a_press) {
             apply_os_headroom(next);
         }
         break;
-    case 3: {
+    case 4: { /* Power Tier Boost / Jump */
         CpuMode wc; EcoMode we; int nc = 0, ne = 0;
-        if (os_check_tier_deficit(g_os_algo, &wc, &we, &nc, &ne)) {
-            trigger_algo_change(g_os_algo);
+        if (os_check_tier_deficit(g_os_out_mode, g_os_filter, &wc, &we, &nc, &ne)) {
+            trigger_combo_change(g_os_out_mode, g_os_filter);
         } else {
             g_hw_tab = HW_TAB_POWER;
         }
@@ -1013,7 +1161,7 @@ void hw_screen_press(int bt) {
         return;
     }
 
-    /* Second modal: CPU/Eco Tier Warning (Boost / Enable Anyway / Cancel) */
+    /* Second modal: CPU/Eco Tier Warning (Boost / Keep Tier / Cancel) */
     if (g_os_warn_open) {
         switch (bt) {
         case BT_UP: case BT_LEFT:
@@ -1030,10 +1178,10 @@ void hw_screen_press(int bt) {
             if (g_os_warn_sel == 0) {
                 if (g_os_warn_need_cpu) platform_cpu_set_mode(g_os_warn_want_cpu);
                 if (g_os_warn_need_eco) platform_eco_set_mode(g_os_warn_want_eco);
-                apply_oversample_algo_now(g_os_warn_algo);
+                apply_oversample_combo_now(g_os_warn_out, g_os_warn_flt);
                 ui_toast(TR("已提升性能档位并启用超采样", "Tier boosted & oversampling enabled"));
             } else if (g_os_warn_sel == 1) {
-                apply_oversample_algo_now(g_os_warn_algo);
+                apply_oversample_combo_now(g_os_warn_out, g_os_warn_flt);
                 ui_toast(TR("保持当前频率档位直接启用超采样", "Oversampling enabled (tier unchanged)"));
             }
             break;
@@ -1041,7 +1189,7 @@ void hw_screen_press(int bt) {
         return;
     }
 
-    /* Second modal: Categorized Oversampling Filter Picker */
+    /* Third modal: Output Engine / Pre-Filter Categorized Picker */
     if (g_os_picker_open) {
         switch (bt) {
         case BT_UP:
@@ -1051,19 +1199,29 @@ void hw_screen_press(int bt) {
             picker_move(1);
             break;
         case BT_L1: case BT_LEFT:
-            picker_jump_tier(-1);
+            picker_jump_group(-1);
             break;
         case BT_R1: case BT_RIGHT:
-            picker_jump_tier(1);
+            picker_jump_group(1);
             break;
         case BT_B: case BT_MENU:
             g_os_picker_open = 0;
             break;
         case BT_A: {
-            OsAlgo chosen = g_os_picker_rows[g_os_picker_sel].algo;
+            int val = g_os_picker_rows[g_os_picker_sel].value;
+            int kind = g_os_picker_kind;
             g_os_picker_open = 0;
-            if (chosen != g_os_algo) {
-                trigger_algo_change(chosen);
+            if (kind == 0) {
+                OsOutMode chosen_out = (OsOutMode)val;
+                if (chosen_out != g_os_out_mode) {
+                    trigger_combo_change(chosen_out, g_os_filter);
+                }
+            } else {
+                OsFilter chosen_flt = (OsFilter)val;
+                OsOutMode target_out = (g_os_out_mode == OS_OUT_OFF) ? OS_OUT_PCM : g_os_out_mode;
+                if (chosen_flt != g_os_filter || target_out != g_os_out_mode) {
+                    trigger_combo_change(target_out, chosen_flt);
+                }
             }
             break;
         }
@@ -1071,7 +1229,7 @@ void hw_screen_press(int bt) {
         return;
     }
 
-    static const int TAB_COUNTS[HW_TAB_COUNT] = { 7, 4, 3 };
+    static const int TAB_COUNTS[HW_TAB_COUNT] = { 7, 5, 3 };
     int cnt = TAB_COUNTS[g_hw_tab];
 
     switch (bt) {

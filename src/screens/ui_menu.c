@@ -264,10 +264,10 @@ static void menu_format_item(int id, char *label, size_t n, int *accent_out, int
         accent = (ust && ust->daemon_alive && ust->connected && g_usb_cfg.enabled);
         break;
     case M_OS_ENGINE: {
-        const OsAlgoMeta *om = os_algo_meta(g_os_algo);
-        if (g_os_algo != OS_ALGO_OFF) {
-            snprintf(label, n, TR("SoC 超采样: %s  \xE2\x80\xBA", "SoC Oversample: %s  \xE2\x80\xBA"),
-                     g_ui_lang == LANG_ZH ? om->name_zh : om->name_en);
+        if (g_os_out_mode != OS_OUT_OFF) {
+            char cb[48];
+            os_combo_badge(g_os_out_mode, g_os_filter, cb, sizeof(cb));
+            snprintf(label, n, TR("SoC 超采样: %s  \xE2\x80\xBA", "SoC Oversample: %s  \xE2\x80\xBA"), cb);
             accent = 1;
         } else {
             snprintf(label, n, "%s", TR("SoC 超采样引擎 (关闭)  \xE2\x80\xBA", "SoC Oversampling (Off)  \xE2\x80\xBA"));
@@ -278,19 +278,20 @@ static void menu_format_item(int id, char *label, size_t n, int *accent_out, int
         int eq_on = (engine_has_active_eq() && !engine_get_eq_bypass()) ||
                     (ust && ust->daemon_alive && ust->connected && ust->eq_enabled) ||
                     (engine_get_replaygain_mode() != RG_OFF) ||
-                    (g_os_algo != OS_ALGO_OFF);
+                    (g_os_out_mode != OS_OUT_OFF);
         snprintf(label, n, "%s", TR("音效与均衡器 (EQ)  \xE2\x80\xBA", "Audio & Equalizer  \xE2\x80\xBA"));
         accent = eq_on;
         break;
     }
     case M_SUB_HW: {
         int hw_on = platform_is_dim_mode() || usb_on || g_usb_toggling ||
-                    platform_eco_get_mode() != ECO_MODE_OFF || g_os_algo != OS_ALGO_OFF;
+                    platform_eco_get_mode() != ECO_MODE_OFF || g_os_out_mode != OS_OUT_OFF;
         if (usb_on) {
             snprintf(label, n, "%s", TR("硬件与超采样 [\xE2\x97\x8F MTP 已开]  \xE2\x80\xBA", "Hardware & OS [\xE2\x97\x8F MTP ON]  \xE2\x80\xBA"));
-        } else if (g_os_algo != OS_ALGO_OFF) {
-            const OsAlgoMeta *om = os_algo_meta(g_os_algo);
-            snprintf(label, n, TR("硬件与超采样 [%s]  \xE2\x80\xBA", "Hardware & OS [%s]  \xE2\x80\xBA"), om->short_badge);
+        } else if (g_os_out_mode != OS_OUT_OFF) {
+            char cb[48];
+            os_combo_badge(g_os_out_mode, g_os_filter, cb, sizeof(cb));
+            snprintf(label, n, TR("硬件与超采样 [%s]  \xE2\x80\xBA", "Hardware & OS [%s]  \xE2\x80\xBA"), cb);
         } else {
             snprintf(label, n, "%s", TR("硬件与超采样设置  \xE2\x80\xBA", "Hardware & Oversampling  \xE2\x80\xBA"));
         }

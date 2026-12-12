@@ -363,7 +363,7 @@ void apply_usb_audio_route(int force_pause) {
     memset(&cfg, 0, sizeof(cfg));
     if (g_usb_cfg.enabled && ust.daemon_alive && ust.connected && ust.card_index >= 0) {
         /* Safety: DSD bitstreams (Native or DoP) must never pass through ALSA EQ */
-        if (os_algo_meta(g_os_algo)->is_dsd && ust.eq_enabled && !ust.sw_vol_fallback) {
+        if (os_out_meta(g_os_out_mode)->is_dsd && ust.eq_enabled && !ust.sw_vol_fallback) {
             usbaudio_link_set_eq_enabled(0);
             ui_toast(TR("DSD 模式已自动旁路 USB EQ", "USB EQ auto-bypassed for DSD"));
         }
@@ -372,7 +372,8 @@ void apply_usb_audio_route(int force_pause) {
         cfg.hi_res_32bit = g_usb_cfg.hi_res_32bit;
         cfg.native_rate = g_usb_cfg.native_rate;
         cfg.sw_vol_fallback = ust.sw_vol_fallback;
-        cfg.oversample_algo = g_os_algo;
+        cfg.oversample_out_mode = g_os_out_mode;
+        cfg.oversample_filter = g_os_filter;
         cfg.oversample_mult = g_os_mult;
         cfg.oversample_dsd_mode = g_os_dsd_mode;
         cfg.oversample_headroom = g_os_headroom;
