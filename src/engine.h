@@ -5,9 +5,14 @@
 
 #define ENGINE_MAX_USB_RATES 16
 
-#define ENGINE_DAC_FMT_S16  (1u << 0)
-#define ENGINE_DAC_FMT_S24  (1u << 1)
-#define ENGINE_DAC_FMT_S32  (1u << 2)
+#define ENGINE_DAC_FMT_S16        (1u << 0)
+#define ENGINE_DAC_FMT_S24        (1u << 1)
+#define ENGINE_DAC_FMT_S32        (1u << 2)
+#define ENGINE_DAC_FMT_DSD_U32_BE (1u << 3)
+#define ENGINE_DAC_FMT_DSD_U32_LE (1u << 4)
+#define ENGINE_DAC_FMT_DSD_U16_BE (1u << 5)
+#define ENGINE_DAC_FMT_DSD_U16_LE (1u << 6)
+#define ENGINE_DAC_FMT_DSD_USBRAW (1u << 8)
 
 typedef struct {
     int    valid;      /* a track has actually started playing */
@@ -25,9 +30,11 @@ typedef struct {
     int          supported_rates[ENGINE_MAX_USB_RATES];
     int          num_supported_rates;
     unsigned int dac_fmt_mask; /* ENGINE_DAC_FMT_* probed from /proc/asound/cardN/stream0 */
+    int          max_native_dsd_osr; /* 0 = none, 64 / 128 / 256 */
     OsAlgo       oversample_algo;
     OsMult       oversample_mult;
-    int          oversample_headroom; /* 1 = -1.5 dB ISP headroom for PCM oversampling */
+    OsDsdMode    oversample_dsd_mode; /* OS_DSD_MODE_NATIVE (default) / OS_DSD_MODE_DOP */
+    int          oversample_headroom; /* OsHeadroomMode: 0=off, 1=static -1.5dB, 2=dynamic True-Peak */
 } EngineAudioConfig;
 
 typedef struct {
@@ -45,8 +52,9 @@ typedef struct {
     int    src_bitrate_kbps;
     char   src_codec[24];
     OsAlgo os_algo;        /* Effective active oversampling algorithm */
-    int    os_factor;      /* Effective factor (1/2/4/8 for PCM, 64/128 for DSD) */
+    int    os_factor;      /* Effective factor (1/2/4/8 for PCM, 64/128/256 for DSD) */
     int    os_is_dop;      /* 1 = active DoP v1.1 DSD64/DSD128 transport */
+    int    os_is_native_dsd; /* 1 = active ALSA direct Native DSD transport */
 } EngineAudioInfo;
 
 extern volatile int g_track_changed;

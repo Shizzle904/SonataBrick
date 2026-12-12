@@ -345,7 +345,13 @@ void draw_now(void) {
             char sr_s[24], badge[128];
             fmt_rate_khz(ainfo.sample_rate, sr_s, sizeof(sr_s));
             if (ainfo.using_usb) {
-                if (ainfo.os_is_dop) {
+                if (ainfo.os_is_native_dsd) {
+                    const char *dsd_tag = (ainfo.os_factor >= 256) ? "DSD256"
+                                        : (ainfo.os_factor >= 128) ? "DSD128" : "DSD64";
+                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 Native %s \xC2\xB7 %s", dsd_tag, sr_s);
+                    draw_pill_badge(tx, pill_y, tw, badge, (SDL_Color){ 205, 165, 255, 255 },
+                                    34, 22, 58, 220, 180, 130, 255, 225);
+                } else if (ainfo.os_is_dop) {
                     snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 DoP %s \xC2\xB7 %s",
                              ainfo.os_factor == 128 ? "DSD128" : "DSD64", sr_s);
                     draw_pill_badge(tx, pill_y, tw, badge, (SDL_Color){ 115, 195, 255, 255 },

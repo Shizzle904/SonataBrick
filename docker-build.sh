@@ -166,7 +166,7 @@ if [ "${CLEAN:-0}" = "1" ]; then
   make clean
 fi
 make -j"$(nproc)" CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" DEPS="$PREFIX" EXTRA_CFLAGS="$EXTRA_SDL_CFLAGS"
-make CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" DEPS="$PREFIX" EXTRA_CFLAGS="$EXTRA_SDL_CFLAGS" test_oversample_arm
+make CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" DEPS="$PREFIX" EXTRA_CFLAGS="$EXTRA_SDL_CFLAGS" test_oversample_arm test_usb_dsd_arm
 cp vibe /tmp/vibe_usb
 
 echo "=== Binary inspection ==="

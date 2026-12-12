@@ -12,7 +12,7 @@ CXXFLAGS = -O2 -Wall -Wno-unused-result -pthread -D_REENTRANT \
            -Isrc -I$(DEPS)/include -I$(DEPS)/include/r8brain $(EXTRA_CFLAGS)
 LDFLAGS  = -L$(DEPS)/lib -Wl,--gc-sections -static-libstdc++ -static-libgcc
 LIBS     = -lavformat -lavcodec -lswscale -lswresample -lavutil -lsoxr -lr8brain -lz \
-           -lSDL2_ttf -lSDL2 -lm -lpthread
+           -lSDL2_ttf -lSDL2 -lm -lpthread -ldl
 
 OBJ_DIR  = build/obj
 C_SRCS   = $(sort $(wildcard src/*.c src/*/*.c))
@@ -40,7 +40,7 @@ test_oversample: tests/test_oversample.c $(OS_C_SRCS) $(OS_CPP_SRCS)
 	done
 	$(HOST_CC) -std=c99 -O2 -Wall -Wextra -Isrc -I$(HOST_DEPS)/include \
 	  tests/test_oversample.c $(OS_C_SRCS) $(OBJ_DIR)/host/*.o \
-	  -L$(HOST_DEPS)/lib -lsoxr -lr8brain -lstdc++ -lm -lpthread -o $@
+	  -L$(HOST_DEPS)/lib -lsoxr -lr8brain -lstdc++ -lm -lpthread -ldl -o $@
 
 test_oversample_arm: tests/test_oversample.c $(OS_C_SRCS) $(OS_CPP_SRCS)
 	@mkdir -p $(OBJ_DIR)/arm_test
@@ -52,7 +52,11 @@ test_oversample_arm: tests/test_oversample.c $(OS_C_SRCS) $(OS_CPP_SRCS)
 	done
 	$(CC) $(CFLAGS) -c tests/test_oversample.c -o $(OBJ_DIR)/arm_test/test_oversample.o
 	$(CXX) $(OBJ_DIR)/arm_test/*.o -L$(DEPS)/lib -Wl,--gc-sections -static-libstdc++ -static-libgcc \
-	  -lsoxr -lr8brain -lm -lpthread -o $@
+	  -lsoxr -lr8brain -lm -lpthread -ldl -o $@
+	$(STRIP) $@
+
+test_usb_dsd_arm: tests/test_usb_dsd.c src/oversample/os_usb_dsd.c src/oversample/os_usb_dsd.h
+	$(CC) $(CFLAGS) tests/test_usb_dsd.c src/oversample/os_usb_dsd.c -lm -lpthread -o $@
 	$(STRIP) $@
 
 vibe: $(OBJS)

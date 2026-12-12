@@ -135,6 +135,7 @@ extern char          g_dim_eq_saved_id[32];
 extern UsbLinkConfig g_usb_cfg;
 extern OsAlgo        g_os_algo;
 extern OsMult        g_os_mult;
+extern OsDsdMode     g_os_dsd_mode;
 extern int           g_os_headroom;
 extern UsbDacDetail  g_dac_detail;
 extern int           g_dac_detail_scroll;

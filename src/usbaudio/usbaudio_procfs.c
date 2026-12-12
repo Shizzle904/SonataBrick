@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "usbaudio_internal.h"
+#include "oversample/os_usb_dsd.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,15 +75,35 @@ static void parse_rates_field(const char *p, int *rates, int *count, int max_rat
     }
 }
 
-/* Unified /proc/asound/card<N>/stream0 Playback parser (supports continuous rates up to 384000 Hz) */
+static void flush_dsd_altset_caps(unsigned int dsd_fmt, const int *alt_rates, int alt_n,
+                                  int *out_max_dsd_osr) {
+    if (!out_max_dsd_osr || dsd_fmt == 0u || alt_n <= 0) return;
+    int bpw = (dsd_fmt == USBLINK_FMT_DSD_U32_BE || dsd_fmt == USBLINK_FMT_DSD_U32_LE) ? 32 : 16;
+    for (int i = 0; i < alt_n; i++) {
+        int r = alt_rates[i];
+        int osr = 0;
+        if (bpw == 32) {
+            if (r >= 352800) osr = 256;
+            else if (r >= 176400) osr = 128;
+            else if (r >= 88200) osr = 64;
+        } else {
+            if (r >= 352800) osr = 128;
+            else if (r >= 176400) osr = 64;
+        }
+        if (osr > *out_max_dsd_osr) *out_max_dsd_osr = osr;
+    }
+}
+
+/* Unified /proc/asound/card<N>/stream0 Playback parser (PCM + Native DSD altsets) */
 static void parse_stream0_playback(int card_idx,
                                    UsbDacAltset *altsets, int *out_num_altsets, int max_altsets,
                                    int *all_rates, int *out_num_rates, int max_rates,
-                                   unsigned int *out_fmt_mask) {
+                                   unsigned int *out_fmt_mask, int *out_max_dsd_osr) {
     if (out_num_altsets) *out_num_altsets = 0;
     if (out_num_rates) *out_num_rates = 0;
     if (out_fmt_mask) *out_fmt_mask = 0u;
-    if (card_idx < 1) return;
+    if (out_max_dsd_osr) *out_max_dsd_osr = 0;
+    if (card_idx < 0) return;
 
     char path[96];
     snprintf(path, sizeof(path), "/proc/asound/card%d/stream0", card_idx);
@@ -92,13 +113,23 @@ static void parse_stream0_playback(int card_idx,
     char line[256];
     int in_playback = 0;
     UsbDacAltset *cur = NULL;
+    unsigned int cur_dsd_fmt = 0u;
+    int cur_alt_rates[USBLINK_MAX_RATES];
+    int cur_alt_n = 0;
+
     while (fgets(line, sizeof(line), fp)) {
         if (strncmp(line, "Playback:", 9) == 0) {
+            flush_dsd_altset_caps(cur_dsd_fmt, cur_alt_rates, cur_alt_n, out_max_dsd_osr);
+            cur_dsd_fmt = 0u;
+            cur_alt_n = 0;
             in_playback = 1;
             cur = NULL;
             continue;
         }
         if (strncmp(line, "Capture:", 8) == 0) {
+            flush_dsd_altset_caps(cur_dsd_fmt, cur_alt_rates, cur_alt_n, out_max_dsd_osr);
+            cur_dsd_fmt = 0u;
+            cur_alt_n = 0;
             in_playback = 0;
             cur = NULL;
             continue;
@@ -106,9 +137,12 @@ static void parse_stream0_playback(int card_idx,
         if (!in_playback) continue;
 
         char *p;
-        if (altsets && out_num_altsets && (p = strstr(line, "Altset ")) != NULL) {
+        if ((p = strstr(line, "Altset ")) != NULL) {
+            flush_dsd_altset_caps(cur_dsd_fmt, cur_alt_rates, cur_alt_n, out_max_dsd_osr);
+            cur_dsd_fmt = 0u;
+            cur_alt_n = 0;
             int aid = atoi(p + 7);
-            if (*out_num_altsets < max_altsets) {
+            if (altsets && out_num_altsets && *out_num_altsets < max_altsets) {
                 cur = &altsets[(*out_num_altsets)++];
                 memset(cur, 0, sizeof(*cur));
                 cur->altset_id = aid;
@@ -120,12 +154,13 @@ static void parse_stream0_playback(int card_idx,
 
         if ((p = strstr(line, "Rates:")) != NULL) {
             const char *rp = p + 6;
+            parse_rates_field(rp, cur_alt_rates, &cur_alt_n, USBLINK_MAX_RATES, NULL, NULL, NULL);
             if (cur) {
                 parse_rates_field(rp, cur->rates, &cur->num_rates, USBLINK_MAX_RATES,
                                   &cur->continuous, &cur->rate_min, &cur->rate_max);
                 sort_rates_asc(cur->rates, cur->num_rates);
             }
-            if (all_rates && out_num_rates) {
+            if (all_rates && out_num_rates && cur_dsd_fmt == 0u) {
                 parse_rates_field(rp, all_rates, out_num_rates, max_rates,
                                   NULL, NULL, NULL);
             }
@@ -135,18 +170,47 @@ static void parse_stream0_playback(int card_idx,
         if ((p = strstr(line, "Format:")) != NULL) {
             p += 7;
             while (*p == ' ' || *p == '\t') p++;
-            char fmt_tmp[32];
+            char fmt_tmp[48];
             snprintf(fmt_tmp, sizeof(fmt_tmp), "%s", p);
             trim_line(fmt_tmp);
-            if (out_fmt_mask) {
-                if (strstr(fmt_tmp, "S32")) *out_fmt_mask |= USBLINK_FMT_S32;
+
+            unsigned int dsd_bit = 0u;
+            int is_usbraw_alt = 0;
+            if (strstr(fmt_tmp, "DSD_U32_BE"))      dsd_bit = USBLINK_FMT_DSD_U32_BE;
+            else if (strstr(fmt_tmp, "DSD_U32_LE")) dsd_bit = USBLINK_FMT_DSD_U32_LE;
+            else if (strstr(fmt_tmp, "DSD_U16_BE")) dsd_bit = USBLINK_FMT_DSD_U16_BE;
+            else if (strstr(fmt_tmp, "DSD_U16_LE")) dsd_bit = USBLINK_FMT_DSD_U16_LE;
+            else if (strstr(fmt_tmp, "SPECIAL")) {
+                /* Linux 4.9 snd-usb-audio labels UAC2 FORMAT_TYPE_I_RAW_DATA as SPECIAL when
+                 * the DAC VID:PID lacks a kernel quirk. Verify via USB descriptors if it's
+                 * genuine 2-ch 32/16-bit raw DSD playable via usbdevfs! */
+                OsUsbDsdDesc udesc;
+                if (os_usb_dsd_probe(card_idx, &udesc)) {
+                    dsd_bit = (udesc.subslot_size == 4) ? USBLINK_FMT_DSD_U32_BE : USBLINK_FMT_DSD_U16_BE;
+                    is_usbraw_alt = 1;
+                }
+            }
+
+            if (dsd_bit != 0u) {
+                cur_dsd_fmt = dsd_bit;
+                if (out_fmt_mask) {
+                    *out_fmt_mask |= dsd_bit;
+                    if (is_usbraw_alt) *out_fmt_mask |= USBLINK_FMT_DSD_USBRAW;
+                }
+            } else if (out_fmt_mask) {
+                if (strstr(fmt_tmp, "S32") || strstr(fmt_tmp, "FLOAT")) *out_fmt_mask |= USBLINK_FMT_S32;
                 else if (strstr(fmt_tmp, "S24")) *out_fmt_mask |= USBLINK_FMT_S24;
                 else if (strstr(fmt_tmp, "S16")) *out_fmt_mask |= USBLINK_FMT_S16;
             }
             if (cur) {
-                snprintf(cur->format, sizeof(cur->format), "%s", fmt_tmp);
+                if (is_usbraw_alt) {
+                    snprintf(cur->format, sizeof(cur->format),
+                             (dsd_bit == USBLINK_FMT_DSD_U32_BE) ? "DSD_U32_BE (USB)" : "DSD_U16_BE (USB)");
+                } else {
+                    snprintf(cur->format, sizeof(cur->format), "%s", fmt_tmp);
+                }
                 if (cur->bit_depth == 0) {
-                    cur->bit_depth = infer_bit_depth_from_fmt(cur->format);
+                    cur->bit_depth = (dsd_bit != 0u) ? 1 : infer_bit_depth_from_fmt(cur->format);
                 }
             }
         } else if (!cur) {
@@ -158,6 +222,7 @@ static void parse_stream0_playback(int card_idx,
             if (b > 0) cur->bit_depth = b;
         }
     }
+    flush_dsd_altset_caps(cur_dsd_fmt, cur_alt_rates, cur_alt_n, out_max_dsd_osr);
     fclose(fp);
 
     if (all_rates && out_num_rates) {
@@ -167,12 +232,13 @@ static void parse_stream0_playback(int card_idx,
 
 void usbaudio_procfs_parse_rates(int card_idx, int *out_rates, int *out_n, int max_rates) {
     if (!out_rates || !out_n || max_rates <= 0) return;
-    parse_stream0_playback(card_idx, NULL, NULL, 0, out_rates, out_n, max_rates, NULL);
+    parse_stream0_playback(card_idx, NULL, NULL, 0, out_rates, out_n, max_rates, NULL, NULL);
 }
 
 void usbaudio_procfs_query_caps(int card_idx, int *out_rates, int *out_n, int max_rates,
-                                unsigned int *out_fmt_mask) {
-    parse_stream0_playback(card_idx, NULL, NULL, 0, out_rates, out_n, max_rates, out_fmt_mask);
+                                unsigned int *out_fmt_mask, int *out_max_native_dsd_osr) {
+    parse_stream0_playback(card_idx, NULL, NULL, 0, out_rates, out_n, max_rates,
+                           out_fmt_mask, out_max_native_dsd_osr);
 }
 
 int usbaudio_link_get_dac_detail(UsbDacDetail *out) {
@@ -180,7 +246,7 @@ int usbaudio_link_get_dac_detail(UsbDacDetail *out) {
     memset(out, 0, sizeof(*out));
     out->card_index = -1;
 
-    if (!g_usblink_state.daemon_alive || !g_usblink_state.connected || g_usblink_state.card_index < 1) {
+    if (!g_usblink_state.daemon_alive || !g_usblink_state.connected || g_usblink_state.card_index < 0) {
         return -1;
     }
 
@@ -207,7 +273,7 @@ int usbaudio_link_get_dac_detail(UsbDacDetail *out) {
 
     /* 2. Parse /proc/asound/card<N>/stream0 Playback altsets */
     parse_stream0_playback(card, out->altsets, &out->num_altsets, USBLINK_MAX_ALTSETS,
-                           NULL, NULL, 0, NULL);
+                           NULL, NULL, 0, NULL, NULL);
 
     /* 3. Read live ALSA hw_params */
     snprintf(path, sizeof(path), "/proc/asound/card%d/pcm0p/sub0/hw_params", card);

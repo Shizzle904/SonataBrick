@@ -18,6 +18,85 @@ static void fmt_rate_khz(int hz, char *out, size_t n) {
     else snprintf(out, n, "%.1f kHz", (double)hz / 1000.0);
 }
 
+/* Match exact Native DSD multiples supported by a DSD altset (container bits * rate) */
+static int altset_is_dsd(const UsbDacAltset *a, int *out_bpw) {
+    if (!a) return 0;
+    int is_dsd = (strstr(a->format, "DSD") != NULL || a->bit_depth == 1);
+    if (!is_dsd) return 0;
+    int bpw = 32;
+    if (strstr(a->format, "16")) bpw = 16;
+    else if (strstr(a->format, "U8")) bpw = 8;
+    if (out_bpw) *out_bpw = bpw;
+    return 1;
+}
+
+static int collect_altset_dsd_osrs(const UsbDacAltset *a, int *osrs, int max_n) {
+    int bpw = 32;
+    if (!altset_is_dsd(a, &bpw) || max_n <= 0) return 0;
+    static const int std_osrs[] = { 64, 128, 256, 512, 1024 };
+    int cnt = 0;
+    for (size_t s = 0; s < sizeof(std_osrs) / sizeof(std_osrs[0]) && cnt < max_n; s++) {
+        int need_rate = (44100 * std_osrs[s]) / bpw;
+        int matched = 0;
+        if (a->continuous && a->rate_min > 0 && a->rate_max > 0) {
+            if (need_rate >= a->rate_min && need_rate <= a->rate_max) matched = 1;
+        }
+        for (int i = 0; i < a->num_rates && !matched; i++) {
+            if (a->rates[i] == need_rate) matched = 1;
+        }
+        if (matched) osrs[cnt++] = std_osrs[s];
+    }
+    return cnt;
+}
+
+static void fmt_dac_dsd_summary(const UsbDacDetail *d, int zh, char *out, size_t n) {
+    int nat_osrs[8];
+    int nat_n = 0;
+    int dop_max = 0;
+    for (int i = 0; i < d->num_altsets; i++) {
+        const UsbDacAltset *a = &d->altsets[i];
+        int bpw = 0;
+        if (altset_is_dsd(a, &bpw)) {
+            int tmp[8];
+            int tn = collect_altset_dsd_osrs(a, tmp, 8);
+            for (int k = 0; k < tn; k++) {
+                int dup = 0;
+                for (int j = 0; j < nat_n; j++) if (nat_osrs[j] == tmp[k]) dup = 1;
+                if (!dup && nat_n < 8) nat_osrs[nat_n++] = tmp[k];
+            }
+        } else if (a->bit_depth >= 24) {
+            for (int r = 0; r < a->num_rates; r++) {
+                if (a->rates[r] >= 705600 && dop_max < 256) dop_max = 256;
+                else if (a->rates[r] >= 352800 && dop_max < 128) dop_max = 128;
+                else if (a->rates[r] >= 176400 && dop_max < 64) dop_max = 64;
+            }
+        }
+    }
+    /* Sort nat_osrs ascending */
+    for (int i = 0; i < nat_n; i++) {
+        for (int j = i + 1; j < nat_n; j++) {
+            if (nat_osrs[j] < nat_osrs[i]) { int t = nat_osrs[i]; nat_osrs[i] = nat_osrs[j]; nat_osrs[j] = t; }
+        }
+    }
+    if (nat_n > 0) {
+        char nbuf[96] = "";
+        for (int i = 0; i < nat_n; i++) {
+            char tk[16];
+            snprintf(tk, sizeof(tk), "%sDSD%d", i > 0 ? "/" : "", nat_osrs[i]);
+            strncat(nbuf, tk, sizeof(nbuf) - strlen(nbuf) - 1);
+        }
+        if (dop_max >= 64) {
+            snprintf(out, n, zh ? "原生 %s · DoP 最高 DSD%d" : "Native %s · DoP up to DSD%d", nbuf, dop_max);
+        } else {
+            snprintf(out, n, zh ? "原生 %s" : "Native %s", nbuf);
+        }
+    } else if (dop_max >= 64) {
+        snprintf(out, n, zh ? "DoP 最高 DSD%d (无原生 DSD Altset)" : "DoP up to DSD%d (No Native Altset)", dop_max);
+    } else {
+        snprintf(out, n, "%s", zh ? "不支持 DSD" : "PCM Only");
+    }
+}
+
 static void draw_card_box(int x, int y, int w, int h, int rad, int sel,
                           int br, int bg_, int bb, int ar, int ag, int ab) {
     fill_round(x, y, w, h, rad, br, bg_, bb, 255);
@@ -68,23 +147,35 @@ void draw_usb_audio(void) {
         snprintf(line1, sizeof(line1), "%s", TR("当前播放文件: 未在播放", "Source: Idle"));
     }
 
-    const char *fmt_s = ainfo.is_float ? "32-bit Float"
-                      : (ainfo.hw_bit_depth == 32 ? "32-bit PCM"
-                      : (ainfo.hw_bit_depth == 24 ? "24-bit PCM" : "16-bit PCM"));
+    char fmt_buf[64];
+    if (ainfo.os_is_native_dsd && ainfo.os_factor >= 64) {
+        snprintf(fmt_buf, sizeof(fmt_buf), "Native DSD%d (1-bit)", ainfo.os_factor);
+    } else if (ainfo.os_is_dop && ainfo.os_factor >= 64) {
+        snprintf(fmt_buf, sizeof(fmt_buf), "DoP DSD%d (1-bit)", ainfo.os_factor);
+    } else {
+        snprintf(fmt_buf, sizeof(fmt_buf), "%s",
+                 ainfo.is_float ? "32-bit Float"
+                 : (ainfo.hw_bit_depth == 32 ? "32-bit PCM"
+                 : (ainfo.hw_bit_depth == 24 ? "24-bit PCM" : "16-bit PCM")));
+    }
     const char *eq_s = (ust.daemon_alive && ust.eq_enabled) ? ust.active_preset_name : TR("已旁路", "Bypass");
     char out_sr_s[24];
-    fmt_rate_khz(ainfo.sample_rate, out_sr_s, sizeof(out_sr_s));
+    if ((ainfo.os_is_native_dsd || ainfo.os_is_dop) && ainfo.os_factor >= 64) {
+        snprintf(out_sr_s, sizeof(out_sr_s), "%.2f MHz", (44.1 * (double)ainfo.os_factor) / 1000.0);
+    } else {
+        fmt_rate_khz(ainfo.sample_rate, out_sr_s, sizeof(out_sr_s));
+    }
     if (ainfo.using_usb) {
         snprintf(line2, sizeof(line2), TR("输出链路: %s%s \xC2\xB7 %s %s \xC2\xB7 EQ: %s",
                                           "Output: %s%s \xC2\xB7 %s %s \xC2\xB7 EQ: %s"),
-                 fmt_s, ainfo.direct_hw ? TR(" (hw直通)", " (hw)") : "",
+                 fmt_buf, ainfo.os_is_native_dsd ? TR(" (USB直通)", " (USB Raw)") : (ainfo.direct_hw ? TR(" (hw直通)", " (hw)") : ""),
                  out_sr_s, g_usb_cfg.native_rate ? TR("原生", "Native") : TR("固定", "Fixed"), eq_s);
     } else {
         snprintf(line2, sizeof(line2), TR("输出链路: %s \xC2\xB7 %s \xC2\xB7 内置扬声器",
-                                          "Output: %s \xC2\xB7 %s \xC2\xB7 Built-in Speaker"), fmt_s, out_sr_s);
+                                          "Output: %s \xC2\xB7 %s \xC2\xB7 Built-in Speaker"), fmt_buf, out_sr_s);
     }
 
-    if (ust.daemon_alive && ust.connected && ust.card_index >= 1) {
+    if (ust.daemon_alive && ust.connected && ust.card_index >= 0) {
         if (ust.sw_vol_fallback) {
             snprintf(line3, sizeof(line3), TR("守护 PID %d \xC2\xB7 %s \xC2\xB7 card %d %.40s \xC2\xB7 软件音量",
                                               "Daemon PID %d \xC2\xB7 %s \xC2\xB7 card %d %.40s \xC2\xB7 SW Vol"),
@@ -121,7 +212,7 @@ void draw_usb_audio(void) {
         TR("USB EQ 开启时旁路内置 EQ", "Auto-Bypass Built-in EQ")
     };
     char vals[USB_OPT_COUNT][96];
-    if (ust.daemon_alive && ust.connected && ust.card_index >= 1) {
+    if (ust.daemon_alive && ust.connected && ust.card_index >= 0) {
         snprintf(vals[0], sizeof(vals[0]), TR("%.26s \xC2\xB7 查看位深与采样率 \xE2\x80\xBA", "%.26s \xC2\xB7 View Formats \xE2\x80\xBA"),
                  ust.card_name[0] ? ust.card_name : "USB DAC");
     } else {
@@ -190,12 +281,19 @@ void draw_usb_dac_detail(void) {
                  g_dac_detail.mixer_name[0] ? g_dac_detail.mixer_name : "PCM",
                  g_dac_detail.db_cur, g_dac_detail.db_min, g_dac_detail.db_max);
     }
+    EngineAudioInfo ainfo;
+    engine_get_audio_info(&ainfo);
     if (g_dac_detail.hw_active) {
         char hw_sr[24];
         fmt_rate_khz(g_dac_detail.hw_rate, hw_sr, sizeof(hw_sr));
         snprintf(h3, sizeof(h3), TR("当前实时硬件链路 (hw_params): %s \xC2\xB7 %s \xC2\xB7 %d 声道",
                                     "Live hw_params: %s \xC2\xB7 %s \xC2\xB7 %dch"),
                  g_dac_detail.hw_format[0] ? g_dac_detail.hw_format : "--", hw_sr, g_dac_detail.hw_channels);
+    } else if (ainfo.using_usb && ainfo.os_is_native_dsd && ainfo.os_factor >= 64) {
+        double mhz = (44.1 * (double)ainfo.os_factor) / 1000.0;
+        snprintf(h3, sizeof(h3), TR("当前实时硬件链路 (USB 直通): Native DSD%d (1-bit \xC2\xB7 %.2f MHz) \xC2\xB7 2 声道",
+                                    "Live USB Direct: Native DSD%d (1-bit \xC2\xB7 %.2f MHz) \xC2\xB7 2ch"),
+                 ainfo.os_factor, mhz);
     } else {
         snprintf(h3, sizeof(h3), "%s", TR("当前实时硬件链路 (hw_params): 空闲 (未在播放)", "Live hw_params: Idle"));
     }
@@ -203,21 +301,21 @@ void draw_usb_dac_detail(void) {
     draw_text(F_M, h1,  S(48), S(82),  S(660), 0, WHITE);
     draw_text(F_S, h1r, W - S(48), S(86), S(240), 2, ACCENT);
     draw_text(F_S, h2,  S(48), S(120), W - S(96), 0, GRAY);
-    draw_text(F_S, h3,  S(48), S(150), W - S(96), 0, g_dac_detail.hw_active ? COL_BLUE : DIM);
+    draw_text(F_S, h3,  S(48), S(150), W - S(96), 0, (g_dac_detail.hw_active || ainfo.os_is_native_dsd) ? COL_BLUE : DIM);
 
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
-    char all_sr[220];
-    snprintf(all_sr, sizeof(all_sr), "%s", TR("支持采样率汇总: ", "Supported Rates: "));
+    char all_sr[280], dsd_sum[96];
+    fmt_dac_dsd_summary(&g_dac_detail, g_ui_lang == LANG_ZH, dsd_sum, sizeof(dsd_sum));
     if (ust.num_supported_rates > 0) {
-        for (int i = 0; i < ust.num_supported_rates; i++) {
-            char tk[24];
-            fmt_rate_khz(ust.supported_rates[i], tk, sizeof(tk));
-            if (i > 0) strncat(all_sr, " / ", sizeof(all_sr) - strlen(all_sr) - 1);
-            strncat(all_sr, tk, sizeof(all_sr) - strlen(all_sr) - 1);
-        }
+        char rlo[24], rhi[24];
+        fmt_rate_khz(ust.supported_rates[0], rlo, sizeof(rlo));
+        fmt_rate_khz(ust.supported_rates[ust.num_supported_rates - 1], rhi, sizeof(rhi));
+        snprintf(all_sr, sizeof(all_sr), TR("PCM: %s ~ %s (%d档)  \xC2\xB7  DSD: %s",
+                                            "PCM: %s - %s (%d rates)  \xC2\xB7  DSD: %s"),
+                 rlo, rhi, ust.num_supported_rates, dsd_sum);
     } else {
-        strncat(all_sr, TR("未上报", "N/A"), sizeof(all_sr) - strlen(all_sr) - 1);
+        snprintf(all_sr, sizeof(all_sr), "DSD: %s", dsd_sum);
     }
     draw_text(F_S, all_sr, S(48), S(180), W - S(96), 0, ACCENT);
 
@@ -260,30 +358,67 @@ void draw_usb_dac_detail(void) {
             const UsbDacAltset *a = &g_dac_detail.altsets[idx];
             int cy = S(278) + r * S(106);
             fill_round(S(28), cy, W - S(56), S(98), S(12), cr, cg, cb, 255);
-            char title[128], br_range[96] = "";
+            char title[160], br_range[96] = "", rates_line[256];
             int ch = (a->channels > 0) ? a->channels : 2;
-            if (a->bit_depth > 0) {
-                snprintf(title, sizeof(title), "Altset #%d  \xC2\xB7  %s (%d-bit)  \xC2\xB7  %dch",
-                         a->altset_id, a->format[0] ? a->format : "PCM", a->bit_depth, ch);
+            int dsd_bpw = 0;
+            if (altset_is_dsd(a, &dsd_bpw)) {
+                int osrs[8];
+                int nosr = collect_altset_dsd_osrs(a, osrs, 8);
+                if (nosr > 0) {
+                    int lo_osr = osrs[0], hi_osr = osrs[nosr - 1];
+                    double hi_mhz = (44.1 * (double)hi_osr) / 1000.0;
+                    if (lo_osr == hi_osr) {
+                        snprintf(title, sizeof(title), "Altset #%d  \xC2\xB7  Native DSD%d \xC2\xB7 %s",
+                                 a->altset_id, hi_osr, a->format);
+                    } else {
+                        snprintf(title, sizeof(title), "Altset #%d  \xC2\xB7  Native DSD%d~%d \xC2\xB7 %s",
+                                 a->altset_id, lo_osr, hi_osr, a->format);
+                    }
+                    snprintf(br_range, sizeof(br_range), TR("1-bit \xC2\xB7 最高 DSD%d (%.2f MHz)",
+                                                            "1-bit \xC2\xB7 Max DSD%d (%.2f MHz)"),
+                             hi_osr, hi_mhz);
+                    snprintf(rates_line, sizeof(rates_line), "%s", TR("精准匹配 DSD: ", "Matched DSD: "));
+                    for (int k = 0; k < nosr; k++) {
+                        char tk[32];
+                        snprintf(tk, sizeof(tk), "%sDSD%d (%.2fM)", k > 0 ? " / " : "",
+                                 osrs[k], (44.1 * (double)osrs[k]) / 1000.0);
+                        strncat(rates_line, tk, sizeof(rates_line) - strlen(rates_line) - 1);
+                    }
+                } else {
+                    snprintf(title, sizeof(title), "Altset #%d  \xC2\xB7  %s (1-bit DSD)  \xC2\xB7  %dch",
+                             a->altset_id, a->format, ch);
+                    snprintf(br_range, sizeof(br_range), "1-bit DSD (%d-bit pkt)", dsd_bpw);
+                    snprintf(rates_line, sizeof(rates_line), "%s", TR("容器时钟: ", "Clock Rates: "));
+                    for (int i = 0; i < a->num_rates; i++) {
+                        char tk[24];
+                        fmt_rate_khz(a->rates[i], tk, sizeof(tk));
+                        if (i > 0) strncat(rates_line, ", ", sizeof(rates_line) - strlen(rates_line) - 1);
+                        strncat(rates_line, tk, sizeof(rates_line) - strlen(rates_line) - 1);
+                    }
+                }
             } else {
-                snprintf(title, sizeof(title), "Altset #%d  \xC2\xB7  %s  \xC2\xB7  %dch",
-                         a->altset_id, a->format[0] ? a->format : "PCM", ch);
+                if (a->bit_depth > 0) {
+                    snprintf(title, sizeof(title), "Altset #%d  \xC2\xB7  %s (%d-bit)  \xC2\xB7  %dch",
+                             a->altset_id, a->format[0] ? a->format : "PCM", a->bit_depth, ch);
+                } else {
+                    snprintf(title, sizeof(title), "Altset #%d  \xC2\xB7  %s  \xC2\xB7  %dch",
+                             a->altset_id, a->format[0] ? a->format : "PCM", ch);
+                }
+                if (a->bit_depth > 0 && a->num_rates > 0) {
+                    long lo_kbps = (long)a->rates[0] * a->bit_depth * ch / 1000;
+                    long hi_kbps = (long)a->rates[a->num_rates - 1] * a->bit_depth * ch / 1000;
+                    if (lo_kbps == hi_kbps) snprintf(br_range, sizeof(br_range), "PCM %ld kbps", hi_kbps);
+                    else snprintf(br_range, sizeof(br_range), "PCM %ld ~ %ld kbps", lo_kbps, hi_kbps);
+                }
+                snprintf(rates_line, sizeof(rates_line), "%s", TR("采样率: ", "Rates: "));
+                for (int i = 0; i < a->num_rates; i++) {
+                    char tk[24];
+                    fmt_rate_khz(a->rates[i], tk, sizeof(tk));
+                    if (i > 0) strncat(rates_line, ", ", sizeof(rates_line) - strlen(rates_line) - 1);
+                    strncat(rates_line, tk, sizeof(rates_line) - strlen(rates_line) - 1);
+                }
             }
-            if (a->bit_depth > 0 && a->num_rates > 0) {
-                long lo_kbps = (long)a->rates[0] * a->bit_depth * ch / 1000;
-                long hi_kbps = (long)a->rates[a->num_rates - 1] * a->bit_depth * ch / 1000;
-                if (lo_kbps == hi_kbps) snprintf(br_range, sizeof(br_range), "PCM %ld kbps", hi_kbps);
-                else snprintf(br_range, sizeof(br_range), "PCM %ld ~ %ld kbps", lo_kbps, hi_kbps);
-            }
-            char rates_line[220];
-            snprintf(rates_line, sizeof(rates_line), "%s", TR("采样率: ", "Rates: "));
-            for (int i = 0; i < a->num_rates; i++) {
-                char tk[24];
-                fmt_rate_khz(a->rates[i], tk, sizeof(tk));
-                if (i > 0) strncat(rates_line, ", ", sizeof(rates_line) - strlen(rates_line) - 1);
-                strncat(rates_line, tk, sizeof(rates_line) - strlen(rates_line) - 1);
-            }
-            draw_text(F_M, title, S(46), cy + S(12), S(560), 0, WHITE);
+            draw_text(F_M, title, S(46), cy + S(12), S(600), 0, WHITE);
             draw_text(F_S, br_range, W - S(46), cy + S(16), S(320), 2, ACCENT);
             draw_text(F_S, rates_line, S(46), cy + S(56), W - S(96), 0, COL_BLUE);
         }

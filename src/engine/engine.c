@@ -73,6 +73,7 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
     int bpf = g_eng.out_bytes_per_frame;
     SDL_AudioFormat fmt = g_eng.out_format;
     int hw_bits = g_eng.out_hw_bits;
+    unsigned int native_dsd_fmt = g_eng.out_native_dsd_fmt;
     int rate = g_eng.out_rate;
     int cap = g_eng.ring_cap_frames;
     int want = (bpf > 0) ? (len / bpf) : 0;
@@ -110,7 +111,11 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
         n = ring_read_locked(cb_f32, n, cap);
     }
     if (n < want) {
-        memset(stream + (size_t)n * (size_t)bpf, 0, (size_t)(want - n) * (size_t)bpf);
+        if (native_dsd_fmt != 0u) {
+            os_fill_native_dsd_silence(stream + (size_t)n * (size_t)bpf, want - n, bpf);
+        } else {
+            memset(stream + (size_t)n * (size_t)bpf, 0, (size_t)(want - n) * (size_t)bpf);
+        }
     }
 
     int stop_hit = 0;
@@ -128,7 +133,11 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
                 if (cut < 0) cut = 0;
                 if (cut > n) cut = n;
                 if (cut < want) {
-                    memset(stream + (size_t)cut * (size_t)bpf, 0, (size_t)(want - cut) * (size_t)bpf);
+                    if (native_dsd_fmt != 0u) {
+                        os_fill_native_dsd_silence(stream + (size_t)cut * (size_t)bpf, want - cut, bpf);
+                    } else {
+                        memset(stream + (size_t)cut * (size_t)bpf, 0, (size_t)(want - cut) * (size_t)bpf);
+                    }
                 }
                 g_eng.rd_pos = g_eng.marks[0].frame;
                 n = cut;
@@ -162,10 +171,11 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
     float cur_rg_gain = 1.0f;
     int src_needs_dither = 0;
     int is_dop = 0;
+    int is_native_dsd = (native_dsd_fmt != 0u) ? 1 : 0;
     int is_muted_state = (g_eng.paused || g_eng.audio_reopening) ? 1 : 0;
     if (g_eng.cur_valid) {
         src_needs_dither = g_eng.cur.needs_dither;
-        is_dop = (!is_muted_state && g_eng.cur.is_dop && fmt == AUDIO_S32SYS && hw_bits >= 24) ? 1 : 0;
+        is_dop = (!is_muted_state && !is_native_dsd && g_eng.cur.is_dop && fmt == AUDIO_S32SYS && hw_bits >= 24) ? 1 : 0;
         ReplayGainMode m = engine_get_replaygain_mode();
         if (m == RG_TRACK && g_eng.cur.rg_track_gain > 0.01f) cur_rg_gain = g_eng.cur.rg_track_gain;
         else if (m == RG_ALBUM && g_eng.cur.rg_album_gain > 0.01f) cur_rg_gain = g_eng.cur.rg_album_gain;
@@ -176,6 +186,27 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
         pthread_cond_signal(&g_eng.cv_space);
     }
     pthread_mutex_unlock(&g_eng.mu);
+
+    if (is_native_dsd) {
+        /* 100% bit-exact ALSA Native DSD passthrough (0x69 balanced idle on mute/underrun) */
+        if (!is_muted_state && n > 0 && cb_f32) {
+            if (bpf == RING_BPF) {
+                memcpy(stream, cb_f32, (size_t)n * (size_t)RING_BPF);
+            } else {
+                const uint8_t *src8 = (const uint8_t *)cb_f32;
+                for (int i = 0; i < n; i++) {
+                    memcpy(stream + (size_t)i * (size_t)bpf, src8 + (size_t)i * (size_t)RING_BPF, (size_t)bpf);
+                }
+            }
+            if (n < want) {
+                os_fill_native_dsd_silence(stream + (size_t)n * (size_t)bpf, want - n, bpf);
+            }
+        } else {
+            os_fill_native_dsd_silence(stream, want, bpf);
+        }
+        dsp_clear_vu();
+        return;
+    }
 
     static uint8_t s_dop_marker = 0x05u;
     if (is_dop) {
@@ -228,6 +259,7 @@ void engine_apply_pause(void) {
     pthread_mutex_unlock(&g_eng.mu);
 
     pthread_mutex_lock(&g_eng.dev_mu);
+    if (g_eng.dsd_dev) os_alsa_dsd_pause(g_eng.dsd_dev, p);
     if (g_eng.dev) SDL_PauseAudioDevice(g_eng.dev, p);
     pthread_mutex_unlock(&g_eng.dev_mu);
 }
@@ -330,7 +362,7 @@ int engine_init(void) {
     g_eng.dec_thr_started = 0;
 
     pthread_mutex_lock(&g_eng.dev_mu);
-    int rc = device_open_sdl_locked(&g_eng.audio_cfg, DEFAULT_OUT_RATE, 1);
+    int rc = device_open_audio_locked(&g_eng.audio_cfg, DEFAULT_OUT_RATE, 0u, 1);
     pthread_mutex_unlock(&g_eng.dev_mu);
     if (rc < 0) {
         free(g_eng.ring_buf); g_eng.ring_buf = NULL;
@@ -342,6 +374,7 @@ int engine_init(void) {
 
     if (pthread_create(&g_eng.dec_thr, NULL, decoder_main, NULL) != 0) {
         pthread_mutex_lock(&g_eng.dev_mu);
+        if (g_eng.dsd_dev) { os_alsa_dsd_close(g_eng.dsd_dev); g_eng.dsd_dev = NULL; }
         if (g_eng.dev) { SDL_CloseAudioDevice(g_eng.dev); g_eng.dev = 0; }
         pthread_mutex_unlock(&g_eng.dev_mu);
         free(g_eng.cb_f32_buf); g_eng.cb_f32_buf = NULL; g_eng.cb_f32_cap = 0;
@@ -369,6 +402,7 @@ void engine_shutdown(void) {
     }
 
     pthread_mutex_lock(&g_eng.dev_mu);
+    if (g_eng.dsd_dev) { os_alsa_dsd_close(g_eng.dsd_dev); g_eng.dsd_dev = NULL; }
     if (g_eng.dev) { SDL_CloseAudioDevice(g_eng.dev); g_eng.dev = 0; }
     pthread_mutex_unlock(&g_eng.dev_mu);
 
@@ -407,6 +441,7 @@ void engine_reset(void) {
     dsp_reset_state();
 
     pthread_mutex_lock(&g_eng.dev_mu);
+    if (g_eng.dsd_dev) os_alsa_dsd_pause(g_eng.dsd_dev, 1);
     if (g_eng.dev) SDL_PauseAudioDevice(g_eng.dev, 1);
     pthread_mutex_unlock(&g_eng.dev_mu);
 }
@@ -522,6 +557,7 @@ void engine_set_pause(int p) {
     pthread_mutex_unlock(&g_eng.mu);
 
     pthread_mutex_lock(&g_eng.dev_mu);
+    if (g_eng.dsd_dev) os_alsa_dsd_pause(g_eng.dsd_dev, p);
     if (g_eng.dev) SDL_PauseAudioDevice(g_eng.dev, p);
     pthread_mutex_unlock(&g_eng.dev_mu);
 }

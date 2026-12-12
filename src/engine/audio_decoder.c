@@ -73,7 +73,8 @@ static int decode_track(int gen, int pos, double seek,
     char path[512];
     int song;
     EngineAudioConfig local_cfg;
-    int cur_rate, cur_hw_bits, prev_is_dop;
+    int cur_rate, cur_hw_bits, prev_is_dop, prev_is_native_dsd;
+    unsigned int cur_native_dsd_fmt;
     SDL_AudioFormat cur_fmt;
 
     AVFormatContext *fc = NULL;
@@ -97,8 +98,11 @@ static int decode_track(int gen, int pos, double seek,
     cur_rate = g_eng.out_rate;
     cur_fmt = g_eng.out_format;
     cur_hw_bits = g_eng.out_hw_bits;
+    cur_native_dsd_fmt = g_eng.out_native_dsd_fmt;
     prev_is_dop = (g_eng.nmarks > 0) ? g_eng.marks[g_eng.nmarks - 1].is_dop
                                      : (g_eng.cur_valid ? g_eng.cur.is_dop : 0);
+    prev_is_native_dsd = (g_eng.nmarks > 0) ? g_eng.marks[g_eng.nmarks - 1].is_native_dsd
+                                            : (g_eng.cur_valid ? g_eng.cur.is_native_dsd : 0);
     pthread_mutex_unlock(&g_eng.mu);
 
     if (avformat_open_input(&fc, path, NULL, NULL) < 0) goto end;
@@ -113,13 +117,13 @@ static int decode_track(int gen, int pos, double seek,
     }
     if (avcodec_open2(cc, codec, NULL) < 0) goto end;
 
-    /* Native USB sample rate & SoC oversampling / DoP planning */
+    /* Native USB sample rate & SoC oversampling / Native DSD / DoP planning */
     OsPlan plan;
     device_plan_audio(cc->sample_rate, &local_cfg, &plan);
     int need_rate_switch = local_cfg.use_usb &&
-                           (local_cfg.native_rate || local_cfg.oversample_algo != OS_ALGO_OFF) &&
-                           (plan.target_rate != cur_rate);
-    int need_dop_drain = (plan.is_dop != prev_is_dop);
+                           (local_cfg.native_rate || local_cfg.oversample_algo != OS_ALGO_OFF || cur_native_dsd_fmt != 0u) &&
+                           (plan.target_rate != cur_rate || plan.native_dsd_fmt != cur_native_dsd_fmt);
+    int need_dop_drain = (plan.is_dop != prev_is_dop) || (plan.is_native_dsd != prev_is_native_dsd);
 
     if (need_rate_switch || need_dop_drain) {
         /* Wait for previous track audio in ring to finish playing cleanly */
@@ -144,7 +148,7 @@ static int decode_track(int gen, int pos, double seek,
             start_paused = g_eng.paused;
             pthread_mutex_unlock(&g_eng.mu);
             if (!aborted) {
-                device_open_sdl_locked(&local_cfg, plan.target_rate, start_paused);
+                device_open_audio_locked(&local_cfg, plan.target_rate, plan.native_dsd_fmt, start_paused);
             }
             pthread_mutex_unlock(&g_eng.dev_mu);
             if (aborted) { result = 0; goto end; }
@@ -153,13 +157,22 @@ static int decode_track(int gen, int pos, double seek,
             cur_rate = g_eng.out_rate;
             cur_fmt = g_eng.out_format;
             cur_hw_bits = g_eng.out_hw_bits;
+            cur_native_dsd_fmt = g_eng.out_native_dsd_fmt;
             pthread_mutex_unlock(&g_eng.mu);
         }
     }
 
-    /* Validate DoP transport requirements against actual kernel-verified format & rate:
-     * NEVER emit DoP if real ALSA hw_bits < 24 (prevents S16 truncation white noise!) */
-    if (plan.is_dop && (cur_fmt != AUDIO_S32SYS || cur_hw_bits < 24 || cur_rate != plan.target_rate)) {
+    /* Validate Native DSD & DoP transport requirements against actual opened hardware */
+    if (plan.is_native_dsd && (cur_native_dsd_fmt != plan.native_dsd_fmt || cur_rate != plan.target_rate)) {
+        fprintf(stderr, "[AUDIO] Native DSD unavailable (got fmt=0x%x rate=%d) -> fallback PCM\n",
+                cur_native_dsd_fmt, cur_rate);
+        plan.is_native_dsd = 0;
+        plan.native_dsd_fmt = 0u;
+        plan.eff_algo = OS_ALGO_OFF;
+        plan.factor = 1;
+        plan.swr_rate = cur_rate;
+    }
+    if (plan.is_dop && (cur_native_dsd_fmt != 0u || cur_fmt != AUDIO_S32SYS || cur_hw_bits < 24 || cur_rate != plan.target_rate)) {
         fprintf(stderr, "[AUDIO] DoP blocked (sdl_fmt=0x%x hw_bits=%d rate=%d want=%d) -> fallback PCM\n",
                 (unsigned)cur_fmt, cur_hw_bits, cur_rate, plan.target_rate);
         plan.is_dop = 0;
@@ -167,7 +180,7 @@ static int decode_track(int gen, int pos, double seek,
         plan.factor = 1;
         plan.swr_rate = cur_rate;
     }
-    if (!plan.is_dop && plan.eff_algo != OS_ALGO_OFF && plan.target_rate != cur_rate) {
+    if (!plan.is_dop && !plan.is_native_dsd && plan.eff_algo != OS_ALGO_OFF && plan.target_rate != cur_rate) {
         plan.eff_algo = OS_ALGO_OFF;
         plan.factor = 1;
         plan.swr_rate = cur_rate;
@@ -175,17 +188,21 @@ static int decode_track(int gen, int pos, double seek,
 
     int swr_out_rate = (plan.eff_algo != OS_ALGO_OFF) ? plan.swr_rate : cur_rate;
     if (plan.eff_algo != OS_ALGO_OFF) {
-        os = os_create(plan.eff_algo, plan.factor, local_cfg.oversample_headroom);
+        os = os_create_ex(plan.eff_algo, swr_out_rate, plan.factor,
+                          local_cfg.oversample_headroom, plan.native_dsd_fmt);
         if (!os) {
             plan.eff_algo = OS_ALGO_OFF;
             plan.is_dop = 0;
+            plan.is_native_dsd = 0;
+            plan.native_dsd_fmt = 0u;
             plan.factor = 1;
             swr_out_rate = cur_rate;
         }
     }
-    fprintf(stderr, "[AUDIO] track plan: src=%d -> swr=%d -> out=%d algo=%d(%s) x%d dop=%d hw_bits=%d\n",
+    fprintf(stderr, "[AUDIO] track plan: src=%d -> swr=%d -> out=%d algo=%d(%s) x%d dop=%d nat_dsd=0x%x hw_bits=%d\n",
             cc->sample_rate, swr_out_rate, cur_rate, (int)plan.eff_algo,
-            os_algo_meta(plan.eff_algo)->short_badge, plan.factor, plan.is_dop, cur_hw_bits);
+            os_algo_meta(plan.eff_algo)->short_badge, plan.factor, plan.is_dop,
+            plan.native_dsd_fmt, cur_hw_bits);
 
     /* Unified 32-bit float internal pipeline: preserves >0 dBFS inter-sample peaks
      * into ReplayGain/EQ and avoids double 16-bit quantization. 16/24-bit integer
@@ -235,7 +252,9 @@ static int decode_track(int gen, int pos, double seek,
     mk.os_algo = os ? plan.eff_algo : OS_ALGO_OFF;
     mk.os_factor = os ? plan.factor : 1;
     mk.is_dop = (os && plan.is_dop) ? 1 : 0;
-    mk.needs_dither = (mk.is_dop) ? 0
+    mk.is_native_dsd = (os && plan.is_native_dsd) ? 1 : 0;
+    mk.native_dsd_fmt = mk.is_native_dsd ? plan.native_dsd_fmt : 0u;
+    mk.needs_dither = (mk.is_dop || mk.is_native_dsd) ? 0
                     : (os || !is_lossless_int || swr_out_rate != cc->sample_rate ||
                        cc->ch_layout.nb_channels != 2 || eff_bits > cur_hw_bits) ? 1 : 0;
 
@@ -244,9 +263,9 @@ static int decode_track(int gen, int pos, double seek,
     format_codec_name(codec, mk.src_codec);
     dsp_parse_replaygain_tags(fc, fc->streams[si], &mk.rg_track_gain, &mk.rg_album_gain);
 
-    /* For DoP DSD mode, apply ReplayGain in float BEFORE SDM (never modify packed DoP words!) */
+    /* For DSD (Native or DoP), apply ReplayGain in float BEFORE SDM (never alter packed DSD bits!) */
     float dop_pre_gain = 1.0f;
-    if (mk.is_dop) {
+    if (mk.is_dop || mk.is_native_dsd) {
         ReplayGainMode rgm = engine_get_replaygain_mode();
         if (rgm == RG_TRACK && mk.rg_track_gain > 0.01f) dop_pre_gain = mk.rg_track_gain;
         else if (rgm == RG_ALBUM && mk.rg_album_gain > 0.01f) dop_pre_gain = mk.rg_album_gain;

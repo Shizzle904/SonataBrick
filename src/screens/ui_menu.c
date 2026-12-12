@@ -588,7 +588,11 @@ void draw_menu(void) {
             int bg_b = sel ? (danger ? 38  : sb_) : cb;
             draw_card_box(cx, iy, col_w, card_h, S(10), sel, bg_r, bg_g, bg_b, bd_r, bd_g, bd_b);
             SDL_Color tc = danger ? (sel ? WHITE : COL_ERR) : (sel ? WHITE : (accent ? ACCENT : GRAY));
-            draw_text(F_S, label, cx + col_w / 2, iy + (card_h - fh_s) / 2, col_w - S(28), 1, tc);
+            draw_text(F_S, label, cx + col_w / 2, iy + (card_h - fh_s) / 2, col_w - S(44), 1, tc);
+            if (sel && menu_item_is_adjustable(id)) {
+                draw_text(F_S, "\xE2\x97\x82", cx + S(14), iy + (card_h - fh_s) / 2, 0, 0, ACCENT);
+                draw_text(F_S, "\xE2\x96\xB8", cx + col_w - S(14), iy + (card_h - fh_s) / 2, 0, 2, ACCENT);
+            }
         }
     }
 
@@ -600,8 +604,8 @@ void draw_menu(void) {
         draw_text(F_S, TR("检测到新音乐文件，请执行「重新扫描曲库」", "New files detected — run Rescan Library"),
                   W / 2, my + mh - S(62), mw - S(48), 1, ACCENT);
     }
-    draw_text(F_S, TR("上下 选择   L1/R1 切换列   A 打开/弹出选择   B 关闭",
-                      "Up/Down Select   L1/R1 Switch Column   A Open/Select   B Close"),
+    draw_text(F_S, TR("方向键 导航   A 弹窗/执行   L1/R1 快切选项   B 关闭",
+                      "D-Pad Navigate   A Open/Select   L1/R1 Step Option   B Close"),
               W / 2, my + mh - S(36), mw - S(48), 1, DIM);
     if (opt_popup_is_open()) opt_popup_draw();
 }
@@ -1051,8 +1055,9 @@ static void sub_press(int bt) {
     case BT_UP:   sub_sel = sub_sel > 0 ? sub_sel - 1 : sub_n - 1; break;
     case BT_DOWN: sub_sel = sub_sel < sub_n - 1 ? sub_sel + 1 : 0; break;
     case BT_LEFT: case BT_RIGHT:
+    case BT_L1:   case BT_R1:
         if (menu_item_is_adjustable(id)) {
-            menu_step_item(id, bt == BT_RIGHT ? 1 : -1, 0);
+            menu_step_item(id, (bt == BT_RIGHT || bt == BT_R1) ? 1 : -1, 0);
         }
         break;
     case BT_A:
@@ -1089,19 +1094,17 @@ void menu_press(int bt) {
     switch (bt) {
     case BT_UP:   menu_sel = menu_sel > 0 ? menu_sel - 1 : cnt - 1; break;
     case BT_DOWN: menu_sel = menu_sel < cnt - 1 ? menu_sel + 1 : 0; break;
-    case BT_L1: case BT_R1:
+    case BT_LEFT: case BT_RIGHT:
+        /* Pure D-pad navigation: Left/Right switches columns cleanly */
         menu_col = 1 - menu_col;
         cnt = (menu_col == 0) ? menu_l_n : menu_r_n;
         if (menu_sel >= cnt) menu_sel = cnt - 1;
         break;
-    case BT_LEFT: case BT_RIGHT: {
+    case BT_L1: case BT_R1: {
+        /* Quick-step focused adjustable option without leaving navigation mode */
         int id = ids[menu_sel];
         if (menu_item_is_adjustable(id)) {
-            menu_step_item(id, bt == BT_RIGHT ? 1 : -1, 0);
-        } else {
-            menu_col = 1 - menu_col;
-            cnt = (menu_col == 0) ? menu_l_n : menu_r_n;
-            if (menu_sel >= cnt) menu_sel = cnt - 1;
+            menu_step_item(id, bt == BT_R1 ? 1 : -1, 0);
         }
         break;
     }

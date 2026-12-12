@@ -5,6 +5,8 @@
 #pragma once
 
 #include "engine.h"
+#include "oversample/os_alsa_dsd.h"
+#include "oversample/os_dither.h"
 #include <SDL.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -24,9 +26,11 @@ typedef struct {
     double  dur, offset;
     int     src_rate, src_bits, src_ch, src_kbps;
     int     needs_dither;               /* 0 = untouched lossless int PCM <= hw_bits (bit-exact) */
-    OsAlgo  os_algo;                    /* effective oversampling algorithm for this track */
-    int     os_factor;                  /* 1/2/4/8 or 64/128 */
-    int     is_dop;                     /* 1 = ring holds packed DoP v1.1 S32_LE stereo pairs */
+    OsAlgo       os_algo;               /* effective oversampling algorithm for this track */
+    int          os_factor;             /* 1/2/4/8 or 64/128/256 */
+    int          is_dop;                /* 1 = ring holds packed DoP v1.1 S32_LE stereo pairs */
+    int          is_native_dsd;         /* 1 = ring holds packed Native DSD words */
+    unsigned int native_dsd_fmt;        /* OS_DAC_FMT_DSD_* bit */
     char    src_codec[24];
     float   rg_track_gain;
     float   rg_album_gain;
@@ -40,8 +44,8 @@ typedef struct {
     float    sm_r;
     float    dyn_floor_db;
     float    dyn_peak_db;
-    uint32_t dither_rng;
-    double   eq_z[2][EQ_BANDS][2];
+    OsDitherState dither_st;
+    double        eq_z[2][EQ_BANDS][2];
 } AudioDspState;
 
 typedef struct {
@@ -54,8 +58,9 @@ typedef struct {
     int               out_rate;
     SDL_AudioFormat   out_format;
     int               out_bytes_per_frame;
-    int               out_hw_bits;      /* effective DAC bit depth: 16, 24, or 32 */
+    int               out_hw_bits;      /* effective DAC bit depth: 1 (Native DSD), 16, 24, or 32 */
     int               out_direct_hw;    /* 1 if opened via hw:N,0 */
+    unsigned int      out_native_dsd_fmt; /* 0 = PCM/DoP via SDL, else OS_DAC_FMT_DSD_* via ALSA */
     uint8_t           dop_marker;       /* 0x05/0xFA continuity for DoP silence fill */
     int               ring_cap_frames;
     int               ring_wake_low;
@@ -96,8 +101,9 @@ typedef struct {
     int               queue_cap;
     int               dec_pos;
 
-    /* SDL audio device & decoder thread */
+    /* Audio devices (SDL for PCM/DoP, ALSA direct for Native DSD) & decoder thread */
     SDL_AudioDeviceID dev;
+    OsAlsaDsdDev     *dsd_dev;
     pthread_t         dec_thr;
     int               dec_thr_started;
     EngineAudioConfig audio_cfg;
@@ -163,4 +169,5 @@ void *decoder_main(void *arg);
 /* ---- audio_device.c ---- */
 void  device_plan_audio(int src_rate, const EngineAudioConfig *cfg, OsPlan *out_plan);
 int   device_select_target_rate(int src_rate, const EngineAudioConfig *cfg);
-int   device_open_sdl_locked(const EngineAudioConfig *cfg, int target_rate, int start_paused);
+int   device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
+                               unsigned int native_dsd_fmt, int start_paused);
