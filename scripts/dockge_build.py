@@ -73,7 +73,7 @@ def sync_to_nas(nas_share):
         for fname in files:
             s = os.path.join(root, fname)
             d = os.path.join(target_dir, fname)
-            if fname.endswith((".c", ".h")):
+            if fname.endswith((".c", ".cpp", ".h", ".hpp")):
                 with open(s, "rb") as f:
                     data = f.read().replace(b"\r\n", b"\n")
                 with open(d, "wb") as f:
@@ -97,6 +97,21 @@ def sync_to_nas(nas_share):
                     f.write(data)
             else:
                 shutil.copy2(s, d)
+
+    tests_dir = os.path.join(LOCAL_ROOT, "tests")
+    dst_tests = os.path.join(nas_share, "tests")
+    if os.path.isdir(tests_dir):
+        if os.path.exists(dst_tests):
+            shutil.rmtree(dst_tests)
+        os.makedirs(dst_tests, exist_ok=True)
+        for fname in os.listdir(tests_dir):
+            s = os.path.join(tests_dir, fname)
+            d = os.path.join(dst_tests, fname)
+            if os.path.isfile(s):
+                with open(s, "rb") as f:
+                    data = f.read().replace(b"\r\n", b"\n")
+                with open(d, "wb") as f:
+                    f.write(data)
     print(f"[sync] Synced project to {nas_share}")
 
 

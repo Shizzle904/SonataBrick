@@ -96,9 +96,10 @@ void settings_save(void) {
             themes[theme_cur].name, vis_mode, platform_led_get_mode() != LED_MODE_OFF ? 1 : 0,
             (int)platform_led_get_mode(), g_ui_lang == LANG_ZH ? "zh" : "en",
             g_keep_awake_cfg, (int)platform_eco_get_mode(), (int)platform_cpu_uv_get_mode(), (int)platform_cpu_get_mode());
-    fprintf(f, "usb_link_enabled=%d\nusb_hi_res_32bit=%d\nusb_native_rate=%d\nusb_hotplug_mode=%d\nusb_dim_eq_preset=%d\nusb_bypass_builtin_eq=%d\nreplaygain=%d\nsort_mode=%d\nlrc_view=%d\neq=",
+    fprintf(f, "usb_link_enabled=%d\nusb_hi_res_32bit=%d\nusb_native_rate=%d\nusb_hotplug_mode=%d\nusb_dim_eq_preset=%d\nusb_bypass_builtin_eq=%d\nos_algo=%d\nos_mult=%d\nos_headroom=%d\nreplaygain=%d\nsort_mode=%d\nlrc_view=%d\neq=",
             g_usb_cfg.enabled, g_usb_cfg.hi_res_32bit, g_usb_cfg.native_rate,
             g_usb_cfg.hotplug_mode, g_usb_cfg.dim_eq_preset, g_usb_cfg.auto_bypass_builtin_eq,
+            (int)g_os_algo, (int)g_os_mult, g_os_headroom,
             (int)engine_get_replaygain_mode(), (int)browse_get_sort(), g_lrc_view);
     for (int k = 0; k < 10; k++) fprintf(f, "%d%s", (int)lroundf(engine_eq_get(k)), k < 9 ? "," : "\n");
     fflush(f);
@@ -149,6 +150,15 @@ void settings_load(void) {
             if (m >= 0 && m < USB_DIM_EQ_COUNT) g_usb_cfg.dim_eq_preset = m;
         }
         else if (!strncmp(line, "usb_bypass_builtin_eq=", 22)) g_usb_cfg.auto_bypass_builtin_eq = atoi(line + 22) != 0;
+        else if (!strncmp(line, "os_algo=", 8)) {
+            int m = atoi(line + 8);
+            if (m >= 0 && m < OS_ALGO_COUNT) g_os_algo = (OsAlgo)m;
+        }
+        else if (!strncmp(line, "os_mult=", 8)) {
+            int m = atoi(line + 8);
+            if (m >= 0 && m < OS_MULT_COUNT) g_os_mult = (OsMult)m;
+        }
+        else if (!strncmp(line, "os_headroom=", 12)) g_os_headroom = atoi(line + 12) != 0;
         else if (!strncmp(line, "replaygain=", 11)) {
             int m = atoi(line + 11);
             if (m >= 0 && m < RG_COUNT) engine_set_replaygain_mode((ReplayGainMode)m);

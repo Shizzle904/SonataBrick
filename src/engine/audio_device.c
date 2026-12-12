@@ -7,43 +7,62 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+/* Read kernel-negotiated format from /proc/asound/card<N>/pcm0p/sub0/hw_params
+ * so we NEVER mistake a silently downgraded S16_LE stream for 24/32-bit (DoP safety!). */
+static int probe_procfs_hw_bits(int card_index, char *fmt_out, size_t fmt_sz) {
+    if (fmt_out && fmt_sz > 0) fmt_out[0] = '\0';
+    if (card_index < 1) return 0;
+    char path[96];
+    snprintf(path, sizeof(path), "/proc/asound/card%d/pcm0p/sub0/hw_params", card_index);
+    FILE *fp = fopen(path, "re");
+    if (!fp) return 0;
+    char line[128];
+    int bits = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "format:", 7) == 0) {
+            const char *p = line + 7;
+            while (*p == ' ' || *p == '\t') p++;
+            char tmp[32];
+            size_t i = 0;
+            while (p[i] && p[i] != '\n' && p[i] != '\r' && p[i] != ' ' && i < sizeof(tmp) - 1) {
+                tmp[i] = p[i];
+                i++;
+            }
+            tmp[i] = '\0';
+            if (fmt_out && fmt_sz > 0) snprintf(fmt_out, fmt_sz, "%s", tmp);
+            if (strstr(tmp, "32") || strstr(tmp, "FLOAT")) bits = 32;
+            else if (strstr(tmp, "24")) bits = 24;
+            else if (strstr(tmp, "16")) bits = 16;
+            break;
+        }
+    }
+    fclose(fp);
+    return bits;
+}
+
+void device_plan_audio(int src_rate, const EngineAudioConfig *cfg, OsPlan *out_plan) {
+    if (!out_plan) return;
+    if (!cfg || !cfg->use_usb || cfg->num_supported_rates <= 0) {
+        out_plan->target_rate = DEFAULT_OUT_RATE;
+        out_plan->swr_rate = DEFAULT_OUT_RATE;
+        out_plan->factor = 1;
+        out_plan->is_dop = 0;
+        out_plan->eff_algo = OS_ALGO_OFF;
+        return;
+    }
+    unsigned int eff_mask = cfg->hi_res_32bit ? cfg->dac_fmt_mask : ENGINE_DAC_FMT_S16;
+    os_plan_target(src_rate, cfg->oversample_algo, cfg->oversample_mult,
+                   cfg->supported_rates, cfg->num_supported_rates,
+                   eff_mask, cfg->sw_vol_fallback,
+                   cfg->native_rate, DEFAULT_OUT_RATE, out_plan);
+}
 
 int device_select_target_rate(int src_rate, const EngineAudioConfig *cfg) {
-    if (!cfg || !cfg->use_usb || cfg->num_supported_rates <= 0) {
-        return DEFAULT_OUT_RATE;
-    }
-    if (!cfg->native_rate || src_rate <= 0) {
-        for (int i = 0; i < cfg->num_supported_rates; i++) {
-            if (cfg->supported_rates[i] == 48000) return 48000;
-        }
-        for (int i = 0; i < cfg->num_supported_rates; i++) {
-            if (cfg->supported_rates[i] == 44100) return 44100;
-        }
-        return cfg->supported_rates[0];
-    }
-    /* 1. Exact native match */
-    for (int i = 0; i < cfg->num_supported_rates; i++) {
-        if (cfg->supported_rates[i] == src_rate) return src_rate;
-    }
-    /* 2. Integer multiple (e.g., 44100 -> 88200) */
-    for (int i = 0; i < cfg->num_supported_rates; i++) {
-        int r = cfg->supported_rates[i];
-        if (r > src_rate && (r % src_rate) == 0) return r;
-    }
-    /* 3. Fallback to 48000 or 44100 if supported */
-    for (int i = 0; i < cfg->num_supported_rates; i++) {
-        if (cfg->supported_rates[i] == 48000) return 48000;
-    }
-    for (int i = 0; i < cfg->num_supported_rates; i++) {
-        if (cfg->supported_rates[i] == 44100) return 44100;
-    }
-    /* 4. Closest supported rate */
-    int best = cfg->supported_rates[0], best_diff = abs(best - src_rate);
-    for (int i = 1; i < cfg->num_supported_rates; i++) {
-        int d = abs(cfg->supported_rates[i] - src_rate);
-        if (d < best_diff) { best_diff = d; best = cfg->supported_rates[i]; }
-    }
-    return best;
+    OsPlan plan;
+    device_plan_audio(src_rate, cfg, &plan);
+    return plan.target_rate;
 }
 
 /* Serialize AUDIODEV mutation under g_eng.env_mu and restore/unset immediately
@@ -88,14 +107,26 @@ typedef struct {
 
 /* g_eng.dev_mu MUST be held; g_eng.mu MUST NOT be held */
 int device_open_sdl_locked(const EngineAudioConfig *cfg, int target_rate, int start_paused) {
+    int had_dev = (g_eng.dev != 0);
     if (g_eng.dev) {
+        SDL_PauseAudioDevice(g_eng.dev, 1);
         SDL_CloseAudioDevice(g_eng.dev);
         g_eng.dev = 0;
     }
 
     int use_usb = (cfg && cfg->use_usb && cfg->card_index >= 1);
+    if (had_dev && use_usb) {
+        /* Allow sunxi-ehci / snd-usb-audio URB teardown & UAC2 clock settle on rate/altset switch */
+        usleep(30000);
+    }
+
     int rate = (target_rate >= 8000 && target_rate <= 384000) ? target_rate : DEFAULT_OUT_RATE;
-    uint16_t want_samples = (rate >= 352800) ? 16384 : (rate >= 88200) ? 8192 : 4096;
+    /* Keep ~92 ms per ALSA period (~185 ms total 2-period buffer) across ALL sample rates
+     * so high-rate USB oversampling (176.4-384 kHz) has the same XRUN immunity as 44.1 kHz. */
+    uint16_t want_samples = (rate >= 352800) ? 32768
+                          : (rate >= 176400) ? 16384
+                          : (rate >= 88200)  ? 8192
+                                             : 4096;
 
     char dev_plug[32], dev_hw[32];
     OpenCand cands[6];
@@ -136,29 +167,38 @@ int device_open_sdl_locked(const EngineAudioConfig *cfg, int target_rate, int st
     const char *used_dev = "default";
     int hw_bits = 16;
     int direct_hw = 0;
+    int max_attempts = use_usb ? 2 : 1;
 
-    for (int ci = 0; ci < ncands && !opened; ci++) {
-        SDL_AudioSpec want;
-        SDL_zero(want);
-        want.freq = rate;
-        want.format = cands[ci].fmt;
-        want.channels = 2;
-        want.samples = want_samples;
-        want.callback = engine_audio_cb;
-        SDL_AudioDeviceID id = open_sdl_with_audiodev(cands[ci].dev, &want, &have, cands[ci].allow_changes);
-        if (!id) continue;
-        /* When probing direct hw:N,0 with ALLOW_FORMAT_CHANGE, reject silent downgrade */
-        if (cands[ci].allow_changes && have.format != cands[ci].fmt) {
-            SDL_CloseAudioDevice(id);
-            continue;
+    for (int attempt = 0; attempt < max_attempts && !opened; attempt++) {
+        if (attempt > 0) {
+            fprintf(stderr, "[AUDIO] USB open retry #%d (rate=%d)\n", attempt, rate);
+            usleep(60000);
         }
-        opened = id;
-        used_dev = cands[ci].dev ? cands[ci].dev : "default";
-        hw_bits = cands[ci].hw_bits;
-        direct_hw = cands[ci].direct_hw;
+        for (int ci = 0; ci < ncands && !opened; ci++) {
+            SDL_AudioSpec want;
+            SDL_zero(want);
+            want.freq = rate;
+            want.format = cands[ci].fmt;
+            want.channels = 2;
+            want.samples = want_samples;
+            want.callback = engine_audio_cb;
+            SDL_AudioDeviceID id = open_sdl_with_audiodev(cands[ci].dev, &want, &have, cands[ci].allow_changes);
+            if (!id) continue;
+            /* When probing direct hw:N,0 with ALLOW_FORMAT_CHANGE, reject silent downgrade */
+            if (cands[ci].allow_changes && have.format != cands[ci].fmt) {
+                SDL_CloseAudioDevice(id);
+                continue;
+            }
+            opened = id;
+            used_dev = cands[ci].dev ? cands[ci].dev : "default";
+            hw_bits = cands[ci].hw_bits;
+            direct_hw = cands[ci].direct_hw;
+        }
     }
 
     if (!opened && use_usb) {
+        fprintf(stderr, "[AUDIO] WARN: USB card %d open failed at rate=%d, falling back to default\n",
+                cfg->card_index, rate);
         used_dev = "default";
         hw_bits = 16;
         direct_hw = 0;
@@ -174,6 +214,13 @@ int device_open_sdl_locked(const EngineAudioConfig *cfg, int target_rate, int st
     }
 
     if (!opened) return -1;
+
+    /* Verify true kernel ALSA hw_params bit depth for USB DACs */
+    char real_hw_fmt[32] = "";
+    if (use_usb) {
+        int real_bits = probe_procfs_hw_bits(cfg->card_index, real_hw_fmt, sizeof(real_hw_fmt));
+        if (real_bits > 0) hw_bits = real_bits;
+    }
 
     int bpf = (have.format == AUDIO_F32SYS || have.format == AUDIO_S32SYS) ? 8 : 4;
     int new_rate = have.freq > 0 ? have.freq : DEFAULT_OUT_RATE;
@@ -196,13 +243,18 @@ int device_open_sdl_locked(const EngineAudioConfig *cfg, int target_rate, int st
         g_eng.cur.offset = el;
         g_eng.cur.frame = 0;
     }
+    /* Clear stale DoP / oversampling flags on every device reopen so callback never emits
+     * bogus DoP idle markers onto a freshly opened PCM stream (prevents DAC mute/lockup). */
+    g_eng.cur.is_dop = 0;
+    g_eng.cur.os_algo = OS_ALGO_OFF;
+    g_eng.cur.os_factor = 1;
     __atomic_store_n(&g_eng.out_rate, new_rate, __ATOMIC_RELEASE);
     g_eng.out_format = have.format;
     g_eng.out_bytes_per_frame = bpf;
     g_eng.out_hw_bits = hw_bits;
     g_eng.out_direct_hw = direct_hw;
     g_eng.ring_cap_frames = RING_CAP_FRAMES;
-    g_eng.ring_wake_low = (new_rate >= 176400) ? (RING_CAP_FRAMES / 2) : (RING_CAP_FRAMES / 4);
+    g_eng.ring_wake_low = (new_rate >= 176400) ? (RING_CAP_FRAMES * 3 / 4) : (RING_CAP_FRAMES / 2);
     if (have.samples > 0) g_eng.period_frames = have.samples;
     if (!use_usb) g_eng.audio_cfg.use_usb = 0;
     g_eng.rd_pos = g_eng.wr_pos = 0;
@@ -218,10 +270,11 @@ int device_open_sdl_locked(const EngineAudioConfig *cfg, int target_rate, int st
     g_eng.dev = opened;
     SDL_PauseAudioDevice(g_eng.dev, start_paused ? 1 : 0);
     snprintf(g_eng.audio_info, sizeof(g_eng.audio_info),
-             "SDL driver=%s dev=%s direct=%d usb=%d freq=%d samples=%d ch=%d fmt=0x%x hw_bits=%d",
+             "SDL driver=%s dev=%s direct=%d usb=%d freq=%d samples=%d ch=%d fmt=0x%x hw_bits=%d(%s)",
              SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
              used_dev, direct_hw, use_usb, have.freq, have.samples, have.channels,
-             (unsigned)have.format, hw_bits);
+             (unsigned)have.format, hw_bits, real_hw_fmt[0] ? real_hw_fmt : "?");
+    fprintf(stderr, "[AUDIO] %s (paused=%d)\n", g_eng.audio_info, start_paused ? 1 : 0);
     return 0;
 }
 
@@ -233,6 +286,7 @@ void engine_reconfigure_audio(const EngineAudioConfig *cfg, int force_pause) {
     int was_valid = g_eng.cur_valid && !g_eng.ended && g_eng.norder > 0;
     int resume_song = g_eng.cur_valid ? g_eng.cur.song : -1;
     int src_rate = g_eng.cur_valid ? g_eng.cur.src_rate : 0;
+    double cur_dur = g_eng.cur_valid ? g_eng.cur.dur : 0.0;
     int want_pause = force_pause ? 1 : g_eng.paused;
 
     __atomic_store_n(&g_eng.audio_reopening, 1, __ATOMIC_RELEASE);
@@ -250,17 +304,23 @@ void engine_reconfigure_audio(const EngineAudioConfig *cfg, int force_pause) {
 
     int target_rate = device_select_target_rate(src_rate, &local_cfg);
 
+    /* Keep newly opened audio device paused until audio_reopening clears and playback resumes */
     pthread_mutex_lock(&g_eng.dev_mu);
-    device_open_sdl_locked(&local_cfg, target_rate, want_pause);
+    device_open_sdl_locked(&local_cfg, target_rate, 1);
     pthread_mutex_unlock(&g_eng.dev_mu);
 
+    double resume_seek = sn_before.elapsed;
+    if (resume_seek < 0.0) resume_seek = 0.0;
+    if (cur_dur > 2.0 && resume_seek > cur_dur - 1.5) resume_seek = cur_dur - 1.5;
+
     pthread_mutex_lock(&g_eng.mu);
+    g_eng.cur.is_dop = 0;
     __atomic_store_n(&g_eng.audio_reopening, 0, __ATOMIC_RELEASE);
     if (was_valid && resume_song >= 0) {
         int p = engine_find_pos_locked(resume_song);
-        engine_play_locked(p, sn_before.elapsed, 1);
+        engine_play_locked(p, resume_seek, 1);
         g_eng.paused = want_pause;
-        g_eng.cur.offset = sn_before.elapsed;
+        g_eng.cur.offset = resume_seek;
         g_eng.cur.frame = g_eng.rd_pos;
     } else {
         pthread_cond_broadcast(&g_eng.cv_cmd);
@@ -288,6 +348,9 @@ void engine_get_audio_info(EngineAudioInfo *out) {
         out->src_channels = g_eng.cur.src_ch;
         out->src_bitrate_kbps = g_eng.cur.src_kbps;
         snprintf(out->src_codec, sizeof(out->src_codec), "%s", g_eng.cur.src_codec);
+        out->os_algo = g_eng.cur.os_algo;
+        out->os_factor = g_eng.cur.os_factor > 0 ? g_eng.cur.os_factor : 1;
+        out->os_is_dop = g_eng.cur.is_dop;
     }
     pthread_mutex_unlock(&g_eng.mu);
 }

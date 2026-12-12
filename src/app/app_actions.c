@@ -23,6 +23,7 @@ void close_all_modals_safe(void) {
     controls_open = 0;
     pick_open = 0;
     queue_open = 0;
+    opt_popup_close();
 }
 
 void screen_off_enter(void) {
@@ -361,10 +362,19 @@ void apply_usb_audio_route(int force_pause) {
     EngineAudioConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     if (g_usb_cfg.enabled && ust.daemon_alive && ust.connected && ust.card_index >= 1) {
+        /* Safety: DoP DSD bitstreams must never pass through ALSA EQ or SW volume */
+        if (os_algo_meta(g_os_algo)->is_dsd && ust.eq_enabled && !ust.sw_vol_fallback) {
+            usbaudio_link_set_eq_enabled(0);
+            ui_toast(TR("DoP DSD 模式已自动旁路 USB EQ", "USB EQ auto-bypassed for DoP DSD"));
+        }
         cfg.use_usb = 1;
         cfg.card_index = ust.card_index;
         cfg.hi_res_32bit = g_usb_cfg.hi_res_32bit;
         cfg.native_rate = g_usb_cfg.native_rate;
+        cfg.sw_vol_fallback = ust.sw_vol_fallback;
+        cfg.oversample_algo = g_os_algo;
+        cfg.oversample_mult = g_os_mult;
+        cfg.oversample_headroom = g_os_headroom;
         cfg.dac_fmt_mask = 0u;
         if (ust.dac_fmt_mask & USBLINK_FMT_S16) cfg.dac_fmt_mask |= ENGINE_DAC_FMT_S16;
         if (ust.dac_fmt_mask & USBLINK_FMT_S24) cfg.dac_fmt_mask |= ENGINE_DAC_FMT_S24;

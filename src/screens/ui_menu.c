@@ -27,10 +27,11 @@ static const ScreenOps OPS_TAGS   = { draw_tags,           tags_press };
 static const ScreenOps OPS_PLNAME = { draw_plname,         plname_press };
 static const ScreenOps OPS_USB    = { draw_usb_audio,      usb_audio_press };
 static const ScreenOps OPS_DAC    = { draw_usb_dac_detail, usb_dac_detail_press };
+static const ScreenOps OPS_HW     = { draw_hw_screen,      hw_screen_press };
 
 const ScreenOps *const g_screens[SCR_COUNT] = {
     &OPS_GRID, &OPS_NOW, &OPS_SEARCH, &OPS_EQ,
-    &OPS_TAGS, &OPS_PLNAME, &OPS_USB, &OPS_DAC
+    &OPS_TAGS, &OPS_PLNAME, &OPS_USB, &OPS_DAC, &OPS_HW
 };
 
 /* ============================ Poweroff Modal ============================ */
@@ -98,6 +99,7 @@ static void sub_build_items(int which) {
         sub_ids[sub_n++] = M_EQ;
         sub_ids[sub_n++] = M_RG;
         if (usbaudio_link_app_installed()) sub_ids[sub_n++] = M_USB_AUDIO;
+        sub_ids[sub_n++] = M_OS_ENGINE;
         sub_ids[sub_n++] = M_LRC_OFFSET;
         if (menu_target_song >= 0 && scr != SCR_NOW) {
             sub_ids[sub_n++] = M_FAV;
@@ -132,7 +134,7 @@ static void menu_format_item(int id, char *label, size_t n, int *accent_out, int
     case M_BG:          snprintf(label, n, "%s", TR("后台继续播放", "Play in Background")); accent = 1; break;
     case M_QUEUE:       snprintf(label, n, "%s", TR("当前播放队列  \xE2\x80\xBA", "Play Queue  \xE2\x80\xBA")); break;
     case M_SLEEP:
-        snprintf(label, n, TR("睡眠定时: %s", "Sleep Timer: %s"), sleep_mode_label(g_sleep_mode));
+        snprintf(label, n, TR("睡眠定时: %s  \xE2\x80\xBA", "Sleep Timer: %s  \xE2\x80\xBA"), sleep_mode_label(g_sleep_mode));
         accent = (g_sleep_mode != SLEEP_OFF);
         break;
     case M_FAV:
@@ -154,12 +156,12 @@ static void menu_format_item(int id, char *label, size_t n, int *accent_out, int
     case M_RG: {
         ReplayGainMode rgm = engine_get_replaygain_mode();
         const char *rgl = (rgm == RG_TRACK) ? TR("单曲", "Track") : (rgm == RG_ALBUM ? TR("专辑", "Album") : TR("关闭", "Off"));
-        snprintf(label, n, TR("响度均衡: %s", "ReplayGain: %s"), rgl);
+        snprintf(label, n, TR("响度均衡: %s  \xE2\x80\xBA", "ReplayGain: %s  \xE2\x80\xBA"), rgl);
         accent = (rgm != RG_OFF);
         break;
     }
     case M_SORT:
-        snprintf(label, n, TR("曲库排序: %s", "Sort By: %s"), browse_sort_label(browse_get_sort()));
+        snprintf(label, n, TR("曲库排序: %s  \xE2\x80\xBA", "Sort By: %s  \xE2\x80\xBA"), browse_sort_label(browse_get_sort()));
         accent = (browse_get_sort() != SORT_NAME);
         break;
     case M_EQ: {
@@ -203,12 +205,12 @@ static void menu_format_item(int id, char *label, size_t n, int *accent_out, int
         accent = g_keep_awake_cfg;
         break;
     case M_ECO:
-        snprintf(label, n, TR("息屏省电: %s", "Screen-Off Eco: %s"),
+        snprintf(label, n, TR("息屏省电: %s  \xE2\x80\xBA", "Screen-Off Eco: %s  \xE2\x80\xBA"),
                  platform_eco_mode_label(platform_eco_get_mode()));
         accent = (platform_eco_get_mode() != ECO_MODE_OFF);
         break;
     case M_CPU:
-        snprintf(label, n, TR("亮屏 CPU: %s", "CPU Mode: %s"),
+        snprintf(label, n, TR("亮屏 CPU: %s  \xE2\x80\xBA", "CPU Mode: %s  \xE2\x80\xBA"),
                  platform_cpu_mode_label(platform_cpu_get_mode()));
         accent = (platform_cpu_get_mode() != CPU_MODE_DEFAULT);
         break;
@@ -239,7 +241,7 @@ static void menu_format_item(int id, char *label, size_t n, int *accent_out, int
         }
         break;
     case M_LED:
-        snprintf(label, n, TR("氛围灯光: %s", "LED Mode: %s"),
+        snprintf(label, n, TR("氛围灯光: %s  \xE2\x80\xBA", "LED Mode: %s  \xE2\x80\xBA"),
                  platform_led_mode_label(platform_led_get_mode()));
         accent = (platform_led_get_mode() != LED_MODE_OFF);
         break;
@@ -261,20 +263,36 @@ static void menu_format_item(int id, char *label, size_t n, int *accent_out, int
         }
         accent = (ust && ust->daemon_alive && ust->connected && g_usb_cfg.enabled);
         break;
+    case M_OS_ENGINE: {
+        const OsAlgoMeta *om = os_algo_meta(g_os_algo);
+        if (g_os_algo != OS_ALGO_OFF) {
+            snprintf(label, n, TR("SoC 超采样: %s  \xE2\x80\xBA", "SoC Oversample: %s  \xE2\x80\xBA"),
+                     g_ui_lang == LANG_ZH ? om->name_zh : om->name_en);
+            accent = 1;
+        } else {
+            snprintf(label, n, "%s", TR("SoC 超采样引擎 (关闭)  \xE2\x80\xBA", "SoC Oversampling (Off)  \xE2\x80\xBA"));
+        }
+        break;
+    }
     case M_SUB_AUDIO: {
         int eq_on = (engine_has_active_eq() && !engine_get_eq_bypass()) ||
                     (ust && ust->daemon_alive && ust->connected && ust->eq_enabled) ||
-                    (engine_get_replaygain_mode() != RG_OFF);
+                    (engine_get_replaygain_mode() != RG_OFF) ||
+                    (g_os_algo != OS_ALGO_OFF);
         snprintf(label, n, "%s", TR("音效与均衡器 (EQ)  \xE2\x80\xBA", "Audio & Equalizer  \xE2\x80\xBA"));
         accent = eq_on;
         break;
     }
     case M_SUB_HW: {
-        int hw_on = platform_is_dim_mode() || usb_on || g_usb_toggling || platform_eco_get_mode() != ECO_MODE_OFF;
+        int hw_on = platform_is_dim_mode() || usb_on || g_usb_toggling ||
+                    platform_eco_get_mode() != ECO_MODE_OFF || g_os_algo != OS_ALGO_OFF;
         if (usb_on) {
-            snprintf(label, n, "%s", TR("硬件与电源 [\xE2\x97\x8F MTP 已开]  \xE2\x80\xBA", "Hardware & Power [\xE2\x97\x8F MTP ON]  \xE2\x80\xBA"));
+            snprintf(label, n, "%s", TR("硬件与超采样 [\xE2\x97\x8F MTP 已开]  \xE2\x80\xBA", "Hardware & OS [\xE2\x97\x8F MTP ON]  \xE2\x80\xBA"));
+        } else if (g_os_algo != OS_ALGO_OFF) {
+            const OsAlgoMeta *om = os_algo_meta(g_os_algo);
+            snprintf(label, n, TR("硬件与超采样 [%s]  \xE2\x80\xBA", "Hardware & OS [%s]  \xE2\x80\xBA"), om->short_badge);
         } else {
-            snprintf(label, n, "%s", TR("硬件与电源设置  \xE2\x80\xBA", "Hardware & Power  \xE2\x80\xBA"));
+            snprintf(label, n, "%s", TR("硬件与超采样设置  \xE2\x80\xBA", "Hardware & Oversampling  \xE2\x80\xBA"));
         }
         accent = hw_on;
         break;
@@ -522,9 +540,10 @@ void draw_menu(void) {
                 draw_text(F_S, "\xE2\x96\xB8", cx + card_w - S(18), iy + (card_h - fh_s) / 2, 0, 2, ACCENT);
             }
         }
-        draw_text_vcenter(F_S, TR("上下 选择   左右 / A 调节执行   B 返回主菜单",
-                                  "Up/Down Select   Left/Right/A Adjust   B Back"),
+        draw_text_vcenter(F_S, TR("上下 选择   A 弹出选择/执行   左右 快捷微调   B 返回",
+                                  "Up/Down Select   A Open/Apply   Left/Right Step   B Back"),
                           W / 2, by + bh - S(40), S(34), bw - S(40), 1, DIM);
+        if (opt_popup_is_open()) opt_popup_draw();
         return;
     }
 
@@ -581,9 +600,10 @@ void draw_menu(void) {
         draw_text(F_S, TR("检测到新音乐文件，请执行「重新扫描曲库」", "New files detected — run Rescan Library"),
                   W / 2, my + mh - S(62), mw - S(48), 1, ACCENT);
     }
-    draw_text(F_S, TR("上下 选择   L1/R1 切换列   左右 / A 调节打开   B 关闭",
-                      "Up/Down Select   L1/R1 Switch Column   Left/Right/A Open   B Close"),
+    draw_text(F_S, TR("上下 选择   L1/R1 切换列   A 打开/弹出选择   B 关闭",
+                      "Up/Down Select   L1/R1 Switch Column   A Open/Select   B Close"),
               W / 2, my + mh - S(36), mw - S(48), 1, DIM);
+    if (opt_popup_is_open()) opt_popup_draw();
 }
 
 /* ============================ Open Menu & Modal Input ============================ */
@@ -647,6 +667,7 @@ void open_menu(void) {
     sub_sel = 0;
     controls_open = 0;
     controls_scroll = 0;
+    opt_popup_close();
 }
 
 static void theme_press(int bt) {
@@ -737,6 +758,99 @@ static void queue_press(int bt) {
     if (queue_sel >= queue_top + vis) queue_top = queue_sel - vis + 1;
 }
 
+static void menu_apply_choice(int id, int val) {
+    char msg[128];
+    switch (id) {
+    case M_SLEEP:
+        sleep_set_mode(val);
+        snprintf(msg, sizeof(msg), TR("睡眠定时: %s", "Sleep Timer: %s"), sleep_mode_label(val));
+        ui_toast(msg);
+        break;
+    case M_RG: {
+        engine_set_replaygain_mode((ReplayGainMode)val);
+        settings_save();
+        const char *rgl = (val == RG_TRACK) ? TR("单曲", "Track") : (val == RG_ALBUM ? TR("专辑", "Album") : TR("关闭", "Off"));
+        snprintf(msg, sizeof(msg), TR("响度均衡 (ReplayGain): %s", "ReplayGain: %s"), rgl);
+        ui_toast(msg);
+        break;
+    }
+    case M_SORT:
+        browse_set_sort((BrowseSortMode)val);
+        browse_apply_sort();
+        vd = 0;
+        reset_roots();
+        vs[0] = saved_root[tab];
+        settings_save();
+        snprintf(msg, sizeof(msg), TR("曲库排序: %s", "Sort By: %s"), browse_sort_label((BrowseSortMode)val));
+        ui_toast(msg);
+        break;
+    case M_ECO: {
+        platform_eco_set_mode((EcoMode)val);
+        settings_save();
+        int eco_khz = (val == ECO_MODE_LIGHT) ? 816000 : ((val == ECO_MODE_BALANCED) ? 600000 : ((val == ECO_MODE_EXTREME) ? 408000 : 0));
+        int steps = (platform_cpu_uv_available() && eco_khz > 0)
+                    ? platform_cpu_uv_steps_for_khz(eco_khz, platform_cpu_uv_get_mode()) : 0;
+        if (steps > 0) {
+            char uvs[16];
+            fmt_mv_x10(steps * 125, uvs, sizeof(uvs));
+            snprintf(msg, sizeof(msg), TR("息屏省电: %s (降压 -%smV)", "Screen-Off Eco: %s (UV -%smV)"),
+                     platform_eco_mode_label((EcoMode)val), uvs);
+        } else {
+            snprintf(msg, sizeof(msg), TR("息屏省电: %s", "Screen-Off Eco: %s"), platform_eco_mode_label((EcoMode)val));
+        }
+        ui_toast(msg);
+        break;
+    }
+    case M_CPU: {
+        platform_cpu_set_mode((CpuMode)val);
+        settings_save();
+        int mhz = platform_cpu_applied_mhz();
+        int uv_mv = platform_cpu_uv_applied_mv_x10();
+        int vcpu  = platform_cpu_vcpu_mv_x10();
+        if (mhz > 0 && uv_mv > 0 && vcpu > 0) {
+            char uvs[16], vcs[16];
+            fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
+            fmt_mv_x10(vcpu, vcs, sizeof(vcs));
+            snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s (%dMHz · -%smV → %smV)", "CPU: %s (%dMHz · -%smV -> %smV)"),
+                     platform_cpu_mode_label((CpuMode)val), mhz, uvs, vcs);
+        } else if (mhz > 0) {
+            snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s (%dMHz)", "CPU Mode: %s (%dMHz)"), platform_cpu_mode_label((CpuMode)val), mhz);
+        } else {
+            snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s", "CPU Mode: %s"), platform_cpu_mode_label((CpuMode)val));
+        }
+        ui_toast(msg);
+        break;
+    }
+    case M_CPU_UV: {
+        platform_cpu_uv_set_mode((CpuUvMode)val);
+        settings_save();
+        int uv_mv = platform_cpu_uv_applied_mv_x10();
+        int vcpu  = platform_cpu_vcpu_mv_x10();
+        if (val == CPU_UV_OFF) {
+            snprintf(msg, sizeof(msg), TR("CPU 降压: %s", "CPU UV: %s"), platform_cpu_uv_mode_label((CpuUvMode)val));
+        } else if (uv_mv > 0 && vcpu > 0) {
+            char uvs[16], vcs[16];
+            fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
+            fmt_mv_x10(vcpu, vcs, sizeof(vcs));
+            snprintf(msg, sizeof(msg), TR("CPU 降压: %s (-%smV → %smV)", "CPU UV: %s (-%smV -> %smV)"),
+                     platform_cpu_uv_mode_label((CpuUvMode)val), uvs, vcs);
+        } else {
+            snprintf(msg, sizeof(msg), TR("CPU 降压: %s (锁频/息屏时生效)", "CPU UV: %s (Active on Locked/Eco)"),
+                     platform_cpu_uv_mode_label((CpuUvMode)val));
+        }
+        ui_toast(msg);
+        break;
+    }
+    case M_LED:
+        platform_led_set_mode((LedMode)val);
+        engine_set_vu_enabled(val == LED_MODE_VU);
+        settings_save();
+        snprintf(msg, sizeof(msg), TR("氛围灯光: %s", "LED Mode: %s"), platform_led_mode_label((LedMode)val));
+        ui_toast(msg);
+        break;
+    }
+}
+
 static void menu_step_item(int id, int d, int is_a) {
     char msg[128];
     switch (id) {
@@ -744,13 +858,15 @@ static void menu_step_item(int id, int d, int is_a) {
     case M_RESUME_LAST: if (is_a) { menu_open = 0; resume_playback(); } break;
     case M_BG:     if (is_a) enter_bg(); break;
     case M_QUEUE:  if (is_a) queue_open_modal(); break;
-    case M_SLEEP: {
-        int next = (g_sleep_mode + (d >= 0 ? 1 : SLEEP_COUNT - 1)) % SLEEP_COUNT;
-        sleep_set_mode(next);
-        snprintf(msg, sizeof(msg), TR("睡眠定时: %s", "Sleep Timer: %s"), sleep_mode_label(next));
-        ui_toast(msg);
+    case M_SLEEP:
+        if (is_a) {
+            const char *opts[SLEEP_COUNT];
+            for (int i = 0; i < SLEEP_COUNT; i++) opts[i] = sleep_mode_label(i);
+            opt_popup_open(M_SLEEP, TR("睡眠定时", "Sleep Timer"), opts, SLEEP_COUNT, g_sleep_mode);
+        } else {
+            menu_apply_choice(M_SLEEP, (g_sleep_mode + (d >= 0 ? 1 : SLEEP_COUNT - 1)) % SLEEP_COUNT);
+        }
         break;
-    }
     case M_FAV:
         if (is_a && menu_target_song >= 0) {
             fav_toggle_song(menu_target_song);
@@ -769,27 +885,23 @@ static void menu_step_item(int id, int d, int is_a) {
         ui_toast(msg);
         break;
     }
-    case M_RG: {
-        int next = ((int)engine_get_replaygain_mode() + (d >= 0 ? 1 : RG_COUNT - 1)) % RG_COUNT;
-        engine_set_replaygain_mode((ReplayGainMode)next);
-        settings_save();
-        const char *rgl = (next == RG_TRACK) ? TR("单曲", "Track") : (next == RG_ALBUM ? TR("专辑", "Album") : TR("关闭", "Off"));
-        snprintf(msg, sizeof(msg), TR("响度均衡 (ReplayGain): %s", "ReplayGain: %s"), rgl);
-        ui_toast(msg);
+    case M_RG:
+        if (is_a) {
+            const char *opts[RG_COUNT] = { TR("关闭", "Off"), TR("单曲 (Track)", "Track"), TR("专辑 (Album)", "Album") };
+            opt_popup_open(M_RG, TR("响度均衡 (ReplayGain)", "ReplayGain"), opts, RG_COUNT, (int)engine_get_replaygain_mode());
+        } else {
+            menu_apply_choice(M_RG, ((int)engine_get_replaygain_mode() + (d >= 0 ? 1 : RG_COUNT - 1)) % RG_COUNT);
+        }
         break;
-    }
-    case M_SORT: {
-        int next = ((int)browse_get_sort() + (d >= 0 ? 1 : SORT_MODE_COUNT - 1)) % SORT_MODE_COUNT;
-        browse_set_sort((BrowseSortMode)next);
-        browse_apply_sort();
-        vd = 0;
-        reset_roots();
-        vs[0] = saved_root[tab];
-        settings_save();
-        snprintf(msg, sizeof(msg), TR("曲库排序: %s", "Sort By: %s"), browse_sort_label((BrowseSortMode)next));
-        ui_toast(msg);
+    case M_SORT:
+        if (is_a) {
+            const char *opts[SORT_MODE_COUNT];
+            for (int i = 0; i < SORT_MODE_COUNT; i++) opts[i] = browse_sort_label((BrowseSortMode)i);
+            opt_popup_open(M_SORT, TR("曲库排序方式", "Library Sort By"), opts, SORT_MODE_COUNT, (int)browse_get_sort());
+        } else {
+            menu_apply_choice(M_SORT, ((int)browse_get_sort() + (d >= 0 ? 1 : SORT_MODE_COUNT - 1)) % SORT_MODE_COUNT);
+        }
         break;
-    }
     case M_EQ:
         if (is_a) { eq_ret_scr = scr; menu_open = 0; sub_open = 0; scr = SCR_EQ; }
         break;
@@ -803,7 +915,10 @@ static void menu_step_item(int id, int d, int is_a) {
         if (is_a) { sub_open = 1; sub_sel = 0; sub_build_items(1); }
         break;
     case M_SUB_HW:
-        if (is_a) { sub_open = 2; sub_sel = 0; sub_build_items(2); }
+        if (is_a) { menu_open = 0; sub_open = 0; hw_screen_open(0); }
+        break;
+    case M_OS_ENGINE:
+        if (is_a) { menu_open = 0; sub_open = 0; hw_screen_open(1); }
         break;
     case M_CONTROLS:
         if (is_a) { controls_open = 1; controls_scroll = 0; }
@@ -825,79 +940,46 @@ static void menu_step_item(int id, int d, int is_a) {
                  ? TR("防休眠接管已开启 (短按电源黑屏 / 长按关机)", "Keep-Awake On (Power: Short=ScreenOff, Long=PowerOff)")
                  : TR("防休眠接管已关闭 (恢复原厂电源键休眠)", "Keep-Awake Off (Stock sleep restored)"));
         break;
-    case M_ECO: {
-        int next = ((int)platform_eco_get_mode() + d + ECO_MODE_COUNT) % ECO_MODE_COUNT;
-        platform_eco_set_mode((EcoMode)next);
-        settings_save();
-        int eco_khz = (next == ECO_MODE_LIGHT) ? 816000 : ((next == ECO_MODE_BALANCED) ? 600000 : ((next == ECO_MODE_EXTREME) ? 408000 : 0));
-        int steps = (platform_cpu_uv_available() && eco_khz > 0)
-                    ? platform_cpu_uv_steps_for_khz(eco_khz, platform_cpu_uv_get_mode()) : 0;
-        if (steps > 0) {
-            char uvs[16];
-            fmt_mv_x10(steps * 125, uvs, sizeof(uvs));
-            snprintf(msg, sizeof(msg), TR("息屏省电: %s (降压 -%smV)", "Screen-Off Eco: %s (UV -%smV)"),
-                     platform_eco_mode_label((EcoMode)next), uvs);
+    case M_ECO:
+        if (is_a) {
+            const char *opts[ECO_MODE_COUNT];
+            for (int i = 0; i < ECO_MODE_COUNT; i++) opts[i] = platform_eco_mode_label((EcoMode)i);
+            opt_popup_open(M_ECO, TR("息屏省电策略", "Screen-Off Eco Mode"), opts, ECO_MODE_COUNT, (int)platform_eco_get_mode());
         } else {
-            snprintf(msg, sizeof(msg), TR("息屏省电: %s", "Screen-Off Eco: %s"), platform_eco_mode_label((EcoMode)next));
+            menu_apply_choice(M_ECO, ((int)platform_eco_get_mode() + d + ECO_MODE_COUNT) % ECO_MODE_COUNT);
         }
-        ui_toast(msg);
         break;
-    }
-    case M_CPU: {
-        int next = ((int)platform_cpu_get_mode() + d + CPU_MODE_COUNT) % CPU_MODE_COUNT;
-        platform_cpu_set_mode((CpuMode)next);
-        settings_save();
-        int mhz = platform_cpu_applied_mhz();
-        int uv_mv = platform_cpu_uv_applied_mv_x10();
-        int vcpu  = platform_cpu_vcpu_mv_x10();
-        if (mhz > 0 && uv_mv > 0 && vcpu > 0) {
-            char uvs[16], vcs[16];
-            fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
-            fmt_mv_x10(vcpu, vcs, sizeof(vcs));
-            snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s (%dMHz · -%smV → %smV)", "CPU: %s (%dMHz · -%smV -> %smV)"),
-                     platform_cpu_mode_label((CpuMode)next), mhz, uvs, vcs);
-        } else if (mhz > 0) {
-            snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s (%dMHz)", "CPU Mode: %s (%dMHz)"), platform_cpu_mode_label((CpuMode)next), mhz);
+    case M_CPU:
+        if (is_a) {
+            const char *opts[CPU_MODE_COUNT];
+            for (int i = 0; i < CPU_MODE_COUNT; i++) opts[i] = platform_cpu_mode_label((CpuMode)i);
+            opt_popup_open(M_CPU, TR("亮屏 CPU 性能档位", "Bright-Screen CPU Mode"), opts, CPU_MODE_COUNT, (int)platform_cpu_get_mode());
         } else {
-            snprintf(msg, sizeof(msg), TR("亮屏 CPU: %s", "CPU Mode: %s"), platform_cpu_mode_label((CpuMode)next));
+            menu_apply_choice(M_CPU, ((int)platform_cpu_get_mode() + d + CPU_MODE_COUNT) % CPU_MODE_COUNT);
         }
-        ui_toast(msg);
         break;
-    }
-    case M_CPU_UV: {
+    case M_CPU_UV:
         if (!platform_cpu_uv_available()) {
             ui_toast(TR("未检测到 tcs4838 降压芯片", "tcs4838 regulator not detected"));
             break;
         }
-        int next = ((int)platform_cpu_uv_get_mode() + d + CPU_UV_COUNT) % CPU_UV_COUNT;
-        platform_cpu_uv_set_mode((CpuUvMode)next);
-        settings_save();
-        int uv_mv = platform_cpu_uv_applied_mv_x10();
-        int vcpu  = platform_cpu_vcpu_mv_x10();
-        if (next == CPU_UV_OFF) {
-            snprintf(msg, sizeof(msg), TR("CPU 降压: %s", "CPU UV: %s"), platform_cpu_uv_mode_label((CpuUvMode)next));
-        } else if (uv_mv > 0 && vcpu > 0) {
-            char uvs[16], vcs[16];
-            fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
-            fmt_mv_x10(vcpu, vcs, sizeof(vcs));
-            snprintf(msg, sizeof(msg), TR("CPU 降压: %s (-%smV → %smV)", "CPU UV: %s (-%smV -> %smV)"),
-                     platform_cpu_uv_mode_label((CpuUvMode)next), uvs, vcs);
+        if (is_a) {
+            const char *opts[CPU_UV_COUNT];
+            for (int i = 0; i < CPU_UV_COUNT; i++) opts[i] = platform_cpu_uv_mode_label((CpuUvMode)i);
+            opt_popup_open(M_CPU_UV, TR("CPU 独立降压 (tcs4838)", "CPU Undervolt (tcs4838)"), opts, CPU_UV_COUNT, (int)platform_cpu_uv_get_mode());
         } else {
-            snprintf(msg, sizeof(msg), TR("CPU 降压: %s (锁频/息屏时生效)", "CPU UV: %s (Active on Locked/Eco)"),
-                     platform_cpu_uv_mode_label((CpuUvMode)next));
+            menu_apply_choice(M_CPU_UV, ((int)platform_cpu_uv_get_mode() + d + CPU_UV_COUNT) % CPU_UV_COUNT);
         }
-        ui_toast(msg);
         break;
-    }
-    case M_LED: {
-        int next = ((int)platform_led_get_mode() + d + LED_MODE_COUNT) % LED_MODE_COUNT;
-        platform_led_set_mode((LedMode)next);
-        engine_set_vu_enabled(next == LED_MODE_VU);
-        settings_save();
-        snprintf(msg, sizeof(msg), TR("氛围灯光: %s", "LED Mode: %s"), platform_led_mode_label((LedMode)next));
-        ui_toast(msg);
+    case M_LED:
+        if (is_a) {
+            const char *opts[LED_MODE_COUNT];
+            for (int i = 0; i < LED_MODE_COUNT; i++) opts[i] = platform_led_mode_label((LedMode)i);
+            opt_popup_open(M_LED, TR("氛围灯光效果", "RGB LED Mode"), opts, LED_MODE_COUNT, (int)platform_led_get_mode());
+        } else {
+            menu_apply_choice(M_LED, ((int)platform_led_get_mode() + d + LED_MODE_COUNT) % LED_MODE_COUNT);
+        }
         break;
-    }
     case M_DIM: {
         int next = !platform_is_dim_mode();
         set_dim_mode_with_eq(next);
@@ -987,6 +1069,14 @@ static void sub_press(int bt) {
 }
 
 void menu_press(int bt) {
+    if (opt_popup_is_open()) {
+        int tag = opt_popup_tag();
+        int chosen = -1;
+        if (opt_popup_press(bt, &chosen) == 1 && chosen >= 0) {
+            menu_apply_choice(tag, chosen);
+        }
+        return;
+    }
     if (theme_open)    { theme_press(bt);    return; }
     if (pick_open)     { pick_press(bt);     return; }
     if (queue_open)    { queue_press(bt);    return; }

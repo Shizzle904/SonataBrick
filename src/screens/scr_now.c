@@ -345,13 +345,27 @@ void draw_now(void) {
             char sr_s[24], badge[128];
             fmt_rate_khz(ainfo.sample_rate, sr_s, sizeof(sr_s));
             if (ainfo.using_usb) {
-                const char *bd_s = ainfo.is_float ? "32-bit Float"
-                                 : (ainfo.hw_bit_depth == 32 ? "32-bit"
-                                 : (ainfo.hw_bit_depth == 24 ? "24-bit" : "16-bit"));
-                snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 %s%s \xC2\xB7 %s",
-                         bd_s, ainfo.direct_hw ? " hw" : "", sr_s);
-                draw_pill_badge(tx, pill_y, tw, badge, ACCENT,
-                                14, 42, 40, 210, ACCENT.r, ACCENT.g, ACCENT.b, 210);
+                if (ainfo.os_is_dop) {
+                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 DoP %s \xC2\xB7 %s",
+                             ainfo.os_factor == 128 ? "DSD128" : "DSD64", sr_s);
+                    draw_pill_badge(tx, pill_y, tw, badge, (SDL_Color){ 115, 195, 255, 255 },
+                                    16, 36, 58, 215, 100, 175, 255, 220);
+                } else if (ainfo.os_algo != OS_ALGO_OFF && ainfo.os_factor > 1) {
+                    const OsAlgoMeta *om = os_algo_meta(ainfo.os_algo);
+                    const char *bd_s = (ainfo.hw_bit_depth == 32 ? "32-bit" : (ainfo.hw_bit_depth == 24 ? "24-bit" : "16-bit"));
+                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 %s%s \xC2\xB7 %s (%dx %s)",
+                             bd_s, ainfo.direct_hw ? " hw" : "", sr_s, ainfo.os_factor, om->short_badge);
+                    draw_pill_badge(tx, pill_y, tw, badge, ACCENT,
+                                    14, 42, 40, 210, ACCENT.r, ACCENT.g, ACCENT.b, 210);
+                } else {
+                    const char *bd_s = ainfo.is_float ? "32-bit Float"
+                                     : (ainfo.hw_bit_depth == 32 ? "32-bit"
+                                     : (ainfo.hw_bit_depth == 24 ? "24-bit" : "16-bit"));
+                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 %s%s \xC2\xB7 %s",
+                             bd_s, ainfo.direct_hw ? " hw" : "", sr_s);
+                    draw_pill_badge(tx, pill_y, tw, badge, ACCENT,
+                                    14, 42, 40, 210, ACCENT.r, ACCENT.g, ACCENT.b, 210);
+                }
             } else {
                 const char *cd = ainfo.src_codec[0] ? ainfo.src_codec : "PCM";
                 if (ainfo.src_bit_depth > 0) snprintf(badge, sizeof(badge), "%s %d-bit \xC2\xB7 %s", cd, ainfo.src_bit_depth, sr_s);

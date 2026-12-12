@@ -11,7 +11,7 @@
 #include <stddef.h>
 
 #define DEFAULT_OUT_RATE 48000          /* Matches Trimui Stock OS built-in PlaybackDmix 48 kHz */
-#define RING_BYTES       (1 << 23)      /* 8 MB power-of-2 ring: 1M stereo F32 frames */
+#define RING_BYTES       (1 << 24)      /* 16 MB power-of-2 ring: 2M stereo F32 frames (~5.9s @ 352.8k) */
 #define RING_BPF         8              /* Unified internal 32-bit float stereo (2 * sizeof(float)) */
 #define RING_CAP_FRAMES  (RING_BYTES / RING_BPF)
 #define MAXMARK          16
@@ -24,6 +24,9 @@ typedef struct {
     double  dur, offset;
     int     src_rate, src_bits, src_ch, src_kbps;
     int     needs_dither;               /* 0 = untouched lossless int PCM <= hw_bits (bit-exact) */
+    OsAlgo  os_algo;                    /* effective oversampling algorithm for this track */
+    int     os_factor;                  /* 1/2/4/8 or 64/128 */
+    int     is_dop;                     /* 1 = ring holds packed DoP v1.1 S32_LE stereo pairs */
     char    src_codec[24];
     float   rg_track_gain;
     float   rg_album_gain;
@@ -53,6 +56,7 @@ typedef struct {
     int               out_bytes_per_frame;
     int               out_hw_bits;      /* effective DAC bit depth: 16, 24, or 32 */
     int               out_direct_hw;    /* 1 if opened via hw:N,0 */
+    uint8_t           dop_marker;       /* 0x05/0xFA continuity for DoP silence fill */
     int               ring_cap_frames;
     int               ring_wake_low;
 
@@ -157,5 +161,6 @@ int   ring_try_seek_locked(double target_sec);
 void *decoder_main(void *arg);
 
 /* ---- audio_device.c ---- */
+void  device_plan_audio(int src_rate, const EngineAudioConfig *cfg, OsPlan *out_plan);
 int   device_select_target_rate(int src_rate, const EngineAudioConfig *cfg);
 int   device_open_sdl_locked(const EngineAudioConfig *cfg, int target_rate, int start_paused);

@@ -7,8 +7,10 @@
 #include <string.h>
 
 int ring_write(int gen, const float *s, int frames) {
-    pthread_mutex_lock(&g_eng.mu);
+    /* Chunk mutex holds to <= 4096 frames (32 KB) so huge FFT/oversampler bursts
+     * (e.g. 131k frames = 1 MB from Sinc16k 8x) never stall the SCHED_FIFO audio callback. */
     while (frames > 0) {
+        pthread_mutex_lock(&g_eng.mu);
         if (gen != g_eng.generation || g_eng.quit || g_eng.audio_reopening) {
             pthread_mutex_unlock(&g_eng.mu);
             return 0;
@@ -20,9 +22,11 @@ int ring_write(int gen, const float *s, int frames) {
                    (g_eng.wr_pos - g_eng.rd_pos) >= g_eng.ring_wake_low) {
                 engine_wait_space_locked(500);
             }
+            pthread_mutex_unlock(&g_eng.mu);
             continue;
         }
         int n = space < frames ? space : frames;
+        if (n > 4096) n = 4096;
         int idx = (int)(g_eng.wr_pos & (cap - 1));
         int first = cap - idx;
         if (first > n) first = n;
@@ -31,10 +35,10 @@ int ring_write(int gen, const float *s, int frames) {
             memcpy(g_eng.ring_buf, s + (size_t)first * 2u, (size_t)(n - first) * (size_t)RING_BPF);
         }
         g_eng.wr_pos += n;
+        pthread_mutex_unlock(&g_eng.mu);
         s += (size_t)n * 2u;
         frames -= n;
     }
-    pthread_mutex_unlock(&g_eng.mu);
     return 1;
 }
 
@@ -105,7 +109,7 @@ int engine_peek(int16_t *out, int frames) {
     float raw[1024 * 2];
 
     pthread_mutex_lock(&g_eng.mu);
-    if (!g_eng.ring_buf || g_eng.audio_reopening) {
+    if (!g_eng.ring_buf || g_eng.audio_reopening || (g_eng.cur_valid && g_eng.cur.is_dop)) {
         pthread_mutex_unlock(&g_eng.mu);
         return 0;
     }

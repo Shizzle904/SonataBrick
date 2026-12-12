@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "oversample/os_engine.h"
 
 #define ENGINE_MAX_USB_RATES 16
 
@@ -20,25 +21,32 @@ typedef struct {
     int          card_index;
     int          hi_res_32bit;
     int          native_rate;
+    int          sw_vol_fallback;
     int          supported_rates[ENGINE_MAX_USB_RATES];
     int          num_supported_rates;
     unsigned int dac_fmt_mask; /* ENGINE_DAC_FMT_* probed from /proc/asound/cardN/stream0 */
+    OsAlgo       oversample_algo;
+    OsMult       oversample_mult;
+    int          oversample_headroom; /* 1 = -1.5 dB ISP headroom for PCM oversampling */
 } EngineAudioConfig;
 
 typedef struct {
-    int  using_usb;
-    int  card_index;
-    int  sample_rate;
-    int  bit_depth;      /* SDL transport bit depth (16 or 32) */
-    int  hw_bit_depth;   /* Effective DAC hardware bit depth (16, 24, or 32) */
-    int  direct_hw;      /* 1 = opened hw:N,0 directly (bypassing ALSA plug) */
-    int  is_float;
-    int  playing_valid;
-    int  src_sample_rate;
-    int  src_bit_depth;
-    int  src_channels;
-    int  src_bitrate_kbps;
-    char src_codec[24];
+    int    using_usb;
+    int    card_index;
+    int    sample_rate;
+    int    bit_depth;      /* SDL transport bit depth (16 or 32) */
+    int    hw_bit_depth;   /* Effective DAC hardware bit depth (16, 24, or 32) */
+    int    direct_hw;      /* 1 = opened hw:N,0 directly (bypassing ALSA plug) */
+    int    is_float;
+    int    playing_valid;
+    int    src_sample_rate;
+    int    src_bit_depth;
+    int    src_channels;
+    int    src_bitrate_kbps;
+    char   src_codec[24];
+    OsAlgo os_algo;        /* Effective active oversampling algorithm */
+    int    os_factor;      /* Effective factor (1/2/4/8 for PCM, 64/128 for DSD) */
+    int    os_is_dop;      /* 1 = active DoP v1.1 DSD64/DSD128 transport */
 } EngineAudioInfo;
 
 extern volatile int g_track_changed;

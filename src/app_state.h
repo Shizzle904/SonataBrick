@@ -39,12 +39,12 @@ static const SDL_Color ACCENT = { 100, 210, 150, 255 };
 enum { F_S, F_M, F_L, F_XL, F_NOTE, NF };
 enum { BT_UP, BT_DOWN, BT_LEFT, BT_RIGHT, BT_A, BT_B, BT_X, BT_Y, BT_L1, BT_R1, BT_SELECT, BT_START, BT_MENU, BT_L2, BT_R2, BT_COUNT };
 enum { HK_PAUSE, HK_NEXT, HK_PREV, HK_N };
-enum { SCR_GRID, SCR_NOW, SCR_SEARCH, SCR_EQ, SCR_TAGS, SCR_PLNAME, SCR_USB_AUDIO, SCR_USB_DAC_DETAIL, SCR_COUNT };
+enum { SCR_GRID, SCR_NOW, SCR_SEARCH, SCR_EQ, SCR_TAGS, SCR_PLNAME, SCR_USB_AUDIO, SCR_USB_DAC_DETAIL, SCR_HW, SCR_COUNT };
 enum {
     M_RESUME, M_RESUME_LAST, M_BG, M_QUIT, M_USB_MTP, M_THEME, M_RESCAN, M_SEARCH,
     M_EQ, M_TAGS, M_ADDPL, M_LANG,
     M_QUEUE, M_SLEEP, M_FAV, M_RG, M_LYRICS, M_LRC_OFFSET, M_SORT,
-    M_KEEP_AWAKE, M_ECO, M_CPU, M_CPU_UV, M_LED, M_DIM, M_USB_AUDIO,
+    M_KEEP_AWAKE, M_ECO, M_CPU, M_CPU_UV, M_LED, M_DIM, M_USB_AUDIO, M_OS_ENGINE,
     M_SUB_AUDIO, M_SUB_HW, M_CONTROLS
 };
 enum { SLEEP_OFF = 0, SLEEP_15M, SLEEP_30M, SLEEP_45M, SLEEP_60M, SLEEP_TRACK, SLEEP_ALBUM, SLEEP_COUNT };
@@ -133,6 +133,9 @@ extern int           g_clean_animating;
 extern Uint32        g_dim_last_a_ms;
 extern char          g_dim_eq_saved_id[32];
 extern UsbLinkConfig g_usb_cfg;
+extern OsAlgo        g_os_algo;
+extern OsMult        g_os_mult;
+extern int           g_os_headroom;
 extern UsbDacDetail  g_dac_detail;
 extern int           g_dac_detail_scroll;
 extern int           g_usb_sel, g_usb_prev_scr;
@@ -240,6 +243,15 @@ void draw_card_frame(int x, int y, int w, int h, int rad, int sel,
 void kbd_box(const Kbd *k, int x, int y, int w, int h, int focused, const char *placeholder);
 void kbd_draw(const Kbd *k, int x0, int y0, int kw, int kh, int focused, const char *a3, const char *a4);
 int  kbd_press(Kbd *k, int bt, int edges);
+
+/* Reusable multi-option popup picker modal (owned by ui/ui_widgets.c) */
+#define OPT_POPUP_MAX 24
+void opt_popup_open(int tag, const char *title, const char *const *labels, int count, int cur_idx);
+int  opt_popup_is_open(void);
+int  opt_popup_tag(void);
+void opt_popup_close(void);
+void opt_popup_draw(void);
+int  opt_popup_press(int bt, int *out_idx); /* 1=confirmed, -1=cancelled, 0=nav */
 
 /* ui/art_loader.c (P7: worker-side pixel ops, upload cap, O(150) LRU) */
 void     art_loader_start(void);
@@ -386,6 +398,11 @@ void draw_usb_audio(void);
 void usb_audio_press(int bt);
 void draw_usb_dac_detail(void);
 void usb_dac_detail_press(int bt);
+
+/* scr_hw.c */
+void hw_screen_open(int initial_tab);
+void draw_hw_screen(void);
+void hw_screen_press(int bt);
 
 /* ui_menu.c */
 void open_menu(void);

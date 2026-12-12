@@ -298,3 +298,127 @@ int kbd_press(Kbd *k, int bt, int edges) {
     }
     return KR_NONE;
 }
+
+/* ============================ Reusable Option Popup Modal ============================ */
+static struct {
+    int  open;
+    int  tag;
+    char title[96];
+    char labels[OPT_POPUP_MAX][96];
+    int  count;
+    int  cur;
+    int  sel;
+    int  top;
+} g_opt_pop;
+
+#define OPT_POPUP_VIS 8
+
+static void opt_popup_sync_scroll(void) {
+    if (g_opt_pop.count <= OPT_POPUP_VIS) { g_opt_pop.top = 0; return; }
+    if (g_opt_pop.sel < g_opt_pop.top) g_opt_pop.top = g_opt_pop.sel;
+    if (g_opt_pop.sel >= g_opt_pop.top + OPT_POPUP_VIS) g_opt_pop.top = g_opt_pop.sel - OPT_POPUP_VIS + 1;
+    int max_top = g_opt_pop.count - OPT_POPUP_VIS;
+    if (g_opt_pop.top < 0) g_opt_pop.top = 0;
+    if (g_opt_pop.top > max_top) g_opt_pop.top = max_top;
+}
+
+void opt_popup_open(int tag, const char *title, const char *const *labels, int count, int cur_idx) {
+    if (!labels || count <= 0) return;
+    if (count > OPT_POPUP_MAX) count = OPT_POPUP_MAX;
+    g_opt_pop.open = 1;
+    g_opt_pop.tag = tag;
+    snprintf(g_opt_pop.title, sizeof(g_opt_pop.title), "%s", title ? title : "");
+    g_opt_pop.count = count;
+    for (int i = 0; i < count; i++) {
+        snprintf(g_opt_pop.labels[i], sizeof(g_opt_pop.labels[i]), "%s", labels[i] ? labels[i] : "");
+    }
+    if (cur_idx < 0 || cur_idx >= count) cur_idx = 0;
+    g_opt_pop.cur = cur_idx;
+    g_opt_pop.sel = cur_idx;
+    g_opt_pop.top = 0;
+    opt_popup_sync_scroll();
+}
+
+int opt_popup_is_open(void) { return g_opt_pop.open; }
+int opt_popup_tag(void)     { return g_opt_pop.tag; }
+void opt_popup_close(void)  { g_opt_pop.open = 0; }
+
+void opt_popup_draw(void) {
+    if (!g_opt_pop.open || g_opt_pop.count <= 0) return;
+    fill(0, 0, W, H, 0, 0, 0, 185);
+
+    int ar = (int)gcol[0], ag = (int)gcol[1], ab = (int)gcol[2];
+    if (ar + ag + ab < 80) { ar = ACCENT.r; ag = ACCENT.g; ab = ACCENT.b; }
+    int mr, mg, mb, cr, cg, cb, sr_, sg_, sb_;
+    theme_rgb(1, 18, 21, 29, &mr, &mg, &mb);
+    cr = mr + 14 > 255 ? 255 : mr + 14;
+    cg = mg + 16 > 255 ? 255 : mg + 16;
+    cb = mb + 22 > 255 ? 255 : mb + 22;
+    sr_ = cr + 26 > 255 ? 255 : cr + 26;
+    sg_ = cg + 28 > 255 ? 255 : cg + 28;
+    sb_ = cb + 36 > 255 ? 255 : cb + 36;
+
+    int vis = g_opt_pop.count < OPT_POPUP_VIS ? g_opt_pop.count : OPT_POPUP_VIS;
+    int row_h = S(52);
+    int bw = S(680);
+    int bh = S(116) + vis * row_h;
+    int bx = (W - bw) / 2;
+    int by = (H - bh) / 2;
+
+    fill_round(bx, by, bw, bh, S(16), mr, mg, mb, 252);
+    draw_round_outline(bx, by, bw, bh, S(16), S(2), ar, ag, ab, 235);
+    draw_text_vcenter(F_L, g_opt_pop.title, W / 2, by + S(8), S(54), bw - S(48), 1, WHITE);
+
+    int list_y = by + S(66);
+    int card_w = bw - S(52);
+    int cx = bx + S(24);
+    int fh_m = fonts[F_M] ? TTF_FontHeight(fonts[F_M]) : S(26);
+
+    for (int k = 0; k < vis; k++) {
+        int i = g_opt_pop.top + k;
+        if (i >= g_opt_pop.count) break;
+        int y = list_y + k * row_h;
+        int sel = (i == g_opt_pop.sel);
+        int is_cur = (i == g_opt_pop.cur);
+        draw_card_frame(cx, y + S(2), card_w, row_h - S(6), S(9), sel,
+                        sel ? sr_ : cr, sel ? sg_ : cg, sel ? sb_ : cb, ar, ag, ab);
+        char line[120];
+        snprintf(line, sizeof(line), "%s%s", is_cur ? "\xE2\x9C\x93 " : "   ", g_opt_pop.labels[i]);
+        draw_text(F_M, line, cx + S(20), y + S(2) + (row_h - S(6) - fh_m) / 2, card_w - S(40), 0,
+                  sel ? WHITE : (is_cur ? ACCENT : GRAY));
+    }
+
+    draw_scrollbar(bx + bw - S(14), list_y + S(2), vis * row_h - S(8), (float)g_opt_pop.top, vis, g_opt_pop.count);
+    draw_text_vcenter(F_S, TR("上下 选择   A 确认   B 取消", "Up/Down Select   A Confirm   B Cancel"),
+                      W / 2, by + bh - S(42), S(34), bw - S(40), 1, GRAY);
+}
+
+int opt_popup_press(int bt, int *out_idx) {
+    if (!g_opt_pop.open) return 0;
+    switch (bt) {
+    case BT_UP:
+        g_opt_pop.sel = (g_opt_pop.sel + g_opt_pop.count - 1) % g_opt_pop.count;
+        opt_popup_sync_scroll();
+        return 0;
+    case BT_DOWN:
+        g_opt_pop.sel = (g_opt_pop.sel + 1) % g_opt_pop.count;
+        opt_popup_sync_scroll();
+        return 0;
+    case BT_L1: case BT_LEFT:
+        g_opt_pop.sel = (g_opt_pop.sel >= OPT_POPUP_VIS) ? (g_opt_pop.sel - OPT_POPUP_VIS) : 0;
+        opt_popup_sync_scroll();
+        return 0;
+    case BT_R1: case BT_RIGHT:
+        g_opt_pop.sel = (g_opt_pop.sel + OPT_POPUP_VIS < g_opt_pop.count) ? (g_opt_pop.sel + OPT_POPUP_VIS) : (g_opt_pop.count - 1);
+        opt_popup_sync_scroll();
+        return 0;
+    case BT_A:
+        if (out_idx) *out_idx = g_opt_pop.sel;
+        g_opt_pop.open = 0;
+        return 1;
+    case BT_B: case BT_MENU:
+        g_opt_pop.open = 0;
+        return -1;
+    }
+    return 0;
+}

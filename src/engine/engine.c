@@ -161,8 +161,11 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
 
     float cur_rg_gain = 1.0f;
     int src_needs_dither = 0;
+    int is_dop = 0;
+    int is_muted_state = (g_eng.paused || g_eng.audio_reopening) ? 1 : 0;
     if (g_eng.cur_valid) {
         src_needs_dither = g_eng.cur.needs_dither;
+        is_dop = (!is_muted_state && g_eng.cur.is_dop && fmt == AUDIO_S32SYS && hw_bits >= 24) ? 1 : 0;
         ReplayGainMode m = engine_get_replaygain_mode();
         if (m == RG_TRACK && g_eng.cur.rg_track_gain > 0.01f) cur_rg_gain = g_eng.cur.rg_track_gain;
         else if (m == RG_ALBUM && g_eng.cur.rg_album_gain > 0.01f) cur_rg_gain = g_eng.cur.rg_album_gain;
@@ -173,6 +176,23 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
         pthread_cond_signal(&g_eng.cv_space);
     }
     pthread_mutex_unlock(&g_eng.mu);
+
+    static uint8_t s_dop_marker = 0x05u;
+    if (is_dop) {
+        /* 100% bit-exact DoP v1.1 passthrough: zero float math, zero EQ/dither/soft-clip */
+        if (n > 0 && cb_f32) {
+            memcpy(stream, cb_f32, (size_t)n * (size_t)RING_BPF);
+            const int32_t *last_pair = (const int32_t *)cb_f32 + (size_t)(n - 1) * 2u;
+            uint8_t lm = (uint8_t)(((uint32_t)last_pair[0]) >> 24);
+            s_dop_marker = (lm == 0x05u) ? 0xFAu : 0x05u;
+        }
+        if (n < want) {
+            os_fill_dop_silence((int32_t *)(stream + (size_t)n * (size_t)bpf), want - n, &s_dop_marker);
+        }
+        dsp_clear_vu();
+        return;
+    }
+    s_dop_marker = 0x05u;
 
     float target_gain = dsp_get_master_gain() * cur_rg_gain;
     dsp_process_block(cb_f32, stream, n, fmt, hw_bits, target_gain, src_needs_dither, dsp_is_vu_enabled());

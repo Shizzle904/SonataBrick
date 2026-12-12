@@ -22,10 +22,11 @@
 #include <libavutil/opt.h>
 
 static int emit(int gen, SwrContext *swr, AVCodecContext *cc, AVFrame *fr,
-                uint8_t **buf, int *cap, int cur_rate) {
+                uint8_t **buf, int *cap, int swr_rate,
+                OsContext *os, float **os_buf, int *os_cap, float pre_gain) {
     int64_t delay = swr_get_delay(swr, cc->sample_rate);
     int n_in = fr ? fr->nb_samples : 0;
-    int need = (int)av_rescale_rnd(delay + n_in, cur_rate, cc->sample_rate, AV_ROUND_UP) + 64;
+    int need = (int)av_rescale_rnd(delay + n_in, swr_rate, cc->sample_rate, AV_ROUND_UP) + 64;
     if (need > *cap) {
         uint8_t *nb = realloc(*buf, (size_t)need * (size_t)RING_BPF);
         if (!nb) return 0;
@@ -35,7 +36,24 @@ static int emit(int gen, SwrContext *swr, AVCodecContext *cc, AVFrame *fr,
     uint8_t *o[1] = { *buf };
     int n = swr_convert(swr, o, need, fr ? (const uint8_t **)fr->extended_data : NULL, n_in);
     if (n <= 0) return 1;
-    return ring_write(gen, (const float *)*buf, n);
+
+    float *f_in = (float *)*buf;
+    if (!os) {
+        return ring_write(gen, f_in, n);
+    }
+    if (pre_gain > 0.0f && (pre_gain < 0.9995f || pre_gain > 1.0005f)) {
+        for (int i = 0; i < n * 2; i++) f_in[i] *= pre_gain;
+    }
+    int max_out = os_max_output_frames(os, n);
+    if (max_out > *os_cap) {
+        float *nb = realloc(*os_buf, (size_t)max_out * (size_t)RING_BPF);
+        if (!nb) return 0;
+        *os_buf = nb;
+        *os_cap = max_out;
+    }
+    int n_out = os_process(os, f_in, n, *os_buf, *os_cap);
+    if (n_out <= 0) return 1;
+    return ring_write(gen, *os_buf, n_out);
 }
 
 static void format_codec_name(const AVCodec *codec, char out[24]) {
@@ -49,15 +67,19 @@ static void format_codec_name(const AVCodec *codec, char out[24]) {
 
 /* returns 1 = finished normally, 0 = aborted (new request/reopen), -1 = failed to open */
 static int decode_track(int gen, int pos, double seek,
-                        AVPacket *pkt, AVFrame *fr, uint8_t **buf, int *bufcap) {
+                        AVPacket *pkt, AVFrame *fr,
+                        uint8_t **buf, int *bufcap,
+                        float **os_buf, int *os_cap) {
     char path[512];
     int song;
     EngineAudioConfig local_cfg;
-    int cur_rate, cur_hw_bits;
+    int cur_rate, cur_hw_bits, prev_is_dop;
+    SDL_AudioFormat cur_fmt;
 
     AVFormatContext *fc = NULL;
     AVCodecContext *cc = NULL;
     SwrContext *swr = NULL;
+    OsContext *os = NULL;
     const AVCodec *codec = NULL;
     AVChannelLayout outl;
     int si, result = -1;
@@ -73,7 +95,10 @@ static int decode_track(int gen, int pos, double seek,
     snprintf(path, sizeof(path), "%s", g_songs[song].path);
     local_cfg = g_eng.audio_cfg;
     cur_rate = g_eng.out_rate;
+    cur_fmt = g_eng.out_format;
     cur_hw_bits = g_eng.out_hw_bits;
+    prev_is_dop = (g_eng.nmarks > 0) ? g_eng.marks[g_eng.nmarks - 1].is_dop
+                                     : (g_eng.cur_valid ? g_eng.cur.is_dop : 0);
     pthread_mutex_unlock(&g_eng.mu);
 
     if (avformat_open_input(&fc, path, NULL, NULL) < 0) goto end;
@@ -88,15 +113,20 @@ static int decode_track(int gen, int pos, double seek,
     }
     if (avcodec_open2(cc, codec, NULL) < 0) goto end;
 
-    /* Native USB sample rate adaptation between tracks */
-    int target_rate = device_select_target_rate(cc->sample_rate, &local_cfg);
-    if (local_cfg.use_usb && local_cfg.native_rate && target_rate != cur_rate) {
-        /* Wait for previous track audio in ring to finish playing before switching sample rate */
+    /* Native USB sample rate & SoC oversampling / DoP planning */
+    OsPlan plan;
+    device_plan_audio(cc->sample_rate, &local_cfg, &plan);
+    int need_rate_switch = local_cfg.use_usb &&
+                           (local_cfg.native_rate || local_cfg.oversample_algo != OS_ALGO_OFF) &&
+                           (plan.target_rate != cur_rate);
+    int need_dop_drain = (plan.is_dop != prev_is_dop);
+
+    if (need_rate_switch || need_dop_drain) {
+        /* Wait for previous track audio in ring to finish playing cleanly */
         pthread_mutex_lock(&g_eng.mu);
         while (gen == g_eng.generation && !g_eng.quit && !g_eng.audio_reopening &&
                (g_eng.wr_pos - g_eng.rd_pos) > 0) {
             if (g_eng.paused) {
-                /* P5: block on cv_space while paused instead of waking every 100ms */
                 pthread_cond_wait(&g_eng.cv_space, &g_eng.mu);
             } else {
                 engine_wait_space_locked(100);
@@ -107,33 +137,67 @@ static int decode_track(int gen, int pos, double seek,
         pthread_mutex_unlock(&g_eng.mu);
         if (aborted) { result = 0; goto end; }
 
-        pthread_mutex_lock(&g_eng.dev_mu);
-        pthread_mutex_lock(&g_eng.mu);
-        aborted = (gen != g_eng.generation || g_eng.quit || g_eng.audio_reopening);
-        start_paused = g_eng.paused;
-        pthread_mutex_unlock(&g_eng.mu);
-        if (!aborted) {
-            device_open_sdl_locked(&local_cfg, target_rate, start_paused);
-        }
-        pthread_mutex_unlock(&g_eng.dev_mu);
-        if (aborted) { result = 0; goto end; }
+        if (need_rate_switch) {
+            pthread_mutex_lock(&g_eng.dev_mu);
+            pthread_mutex_lock(&g_eng.mu);
+            aborted = (gen != g_eng.generation || g_eng.quit || g_eng.audio_reopening);
+            start_paused = g_eng.paused;
+            pthread_mutex_unlock(&g_eng.mu);
+            if (!aborted) {
+                device_open_sdl_locked(&local_cfg, plan.target_rate, start_paused);
+            }
+            pthread_mutex_unlock(&g_eng.dev_mu);
+            if (aborted) { result = 0; goto end; }
 
-        pthread_mutex_lock(&g_eng.mu);
-        cur_rate = g_eng.out_rate;
-        cur_hw_bits = g_eng.out_hw_bits;
-        pthread_mutex_unlock(&g_eng.mu);
+            pthread_mutex_lock(&g_eng.mu);
+            cur_rate = g_eng.out_rate;
+            cur_fmt = g_eng.out_format;
+            cur_hw_bits = g_eng.out_hw_bits;
+            pthread_mutex_unlock(&g_eng.mu);
+        }
     }
+
+    /* Validate DoP transport requirements against actual kernel-verified format & rate:
+     * NEVER emit DoP if real ALSA hw_bits < 24 (prevents S16 truncation white noise!) */
+    if (plan.is_dop && (cur_fmt != AUDIO_S32SYS || cur_hw_bits < 24 || cur_rate != plan.target_rate)) {
+        fprintf(stderr, "[AUDIO] DoP blocked (sdl_fmt=0x%x hw_bits=%d rate=%d want=%d) -> fallback PCM\n",
+                (unsigned)cur_fmt, cur_hw_bits, cur_rate, plan.target_rate);
+        plan.is_dop = 0;
+        plan.eff_algo = OS_ALGO_OFF;
+        plan.factor = 1;
+        plan.swr_rate = cur_rate;
+    }
+    if (!plan.is_dop && plan.eff_algo != OS_ALGO_OFF && plan.target_rate != cur_rate) {
+        plan.eff_algo = OS_ALGO_OFF;
+        plan.factor = 1;
+        plan.swr_rate = cur_rate;
+    }
+
+    int swr_out_rate = (plan.eff_algo != OS_ALGO_OFF) ? plan.swr_rate : cur_rate;
+    if (plan.eff_algo != OS_ALGO_OFF) {
+        os = os_create(plan.eff_algo, plan.factor, local_cfg.oversample_headroom);
+        if (!os) {
+            plan.eff_algo = OS_ALGO_OFF;
+            plan.is_dop = 0;
+            plan.factor = 1;
+            swr_out_rate = cur_rate;
+        }
+    }
+    fprintf(stderr, "[AUDIO] track plan: src=%d -> swr=%d -> out=%d algo=%d(%s) x%d dop=%d hw_bits=%d\n",
+            cc->sample_rate, swr_out_rate, cur_rate, (int)plan.eff_algo,
+            os_algo_meta(plan.eff_algo)->short_badge, plan.factor, plan.is_dop, cur_hw_bits);
 
     /* Unified 32-bit float internal pipeline: preserves >0 dBFS inter-sample peaks
      * into ReplayGain/EQ and avoids double 16-bit quantization. 16/24-bit integer
      * PCM round-trips 100% bit-exact in IEEE-754 float. */
     av_channel_layout_default(&outl, 2);
-    if (swr_alloc_set_opts2(&swr, &outl, AV_SAMPLE_FMT_FLT, cur_rate,
+    if (swr_alloc_set_opts2(&swr, &outl, AV_SAMPLE_FMT_FLT, swr_out_rate,
                             &cc->ch_layout, cc->sample_fmt, cc->sample_rate, 0, NULL) < 0) {
         goto end;
     }
-    if (cur_rate != cc->sample_rate) {
-        av_opt_set_sample_fmt(swr, "isf", AV_SAMPLE_FMT_FLTP, 0);
+    if (swr_out_rate != cc->sample_rate) {
+        /* Note: "internal_sample_fmt" (NOT "isf" which overrides in_sample_fmt!) */
+        av_opt_set_sample_fmt(swr, "internal_sample_fmt", AV_SAMPLE_FMT_FLTP, 0);
         av_opt_set_int(swr, "filter_size", 64, 0);
         av_opt_set_double(swr, "kaiser_beta", 12.0, 0);
         av_opt_set_double(swr, "cutoff", 0.96, 0);
@@ -168,7 +232,11 @@ static int decode_track(int gen, int pos, double seek,
     if (eff_bits <= 0 && is_lossless_int) {
         eff_bits = (cc->sample_fmt == AV_SAMPLE_FMT_S16 || cc->sample_fmt == AV_SAMPLE_FMT_S16P) ? 16 : 24;
     }
-    mk.needs_dither = (!is_lossless_int || cur_rate != cc->sample_rate ||
+    mk.os_algo = os ? plan.eff_algo : OS_ALGO_OFF;
+    mk.os_factor = os ? plan.factor : 1;
+    mk.is_dop = (os && plan.is_dop) ? 1 : 0;
+    mk.needs_dither = (mk.is_dop) ? 0
+                    : (os || !is_lossless_int || swr_out_rate != cc->sample_rate ||
                        cc->ch_layout.nb_channels != 2 || eff_bits > cur_hw_bits) ? 1 : 0;
 
     int64_t br = fc->bit_rate > 0 ? fc->bit_rate : cc->bit_rate;
@@ -176,13 +244,25 @@ static int decode_track(int gen, int pos, double seek,
     format_codec_name(codec, mk.src_codec);
     dsp_parse_replaygain_tags(fc, fc->streams[si], &mk.rg_track_gain, &mk.rg_album_gain);
 
+    /* For DoP DSD mode, apply ReplayGain in float BEFORE SDM (never modify packed DoP words!) */
+    float dop_pre_gain = 1.0f;
+    if (mk.is_dop) {
+        ReplayGainMode rgm = engine_get_replaygain_mode();
+        if (rgm == RG_TRACK && mk.rg_track_gain > 0.01f) dop_pre_gain = mk.rg_track_gain;
+        else if (rgm == RG_ALBUM && mk.rg_album_gain > 0.01f) dop_pre_gain = mk.rg_album_gain;
+        else if (rgm == RG_ALBUM && mk.rg_track_gain > 0.01f) dop_pre_gain = mk.rg_track_gain;
+    }
+
     if (!ring_push_mark(gen, &mk)) { result = 0; goto end; }
 
     result = 1;
     while (result == 1 && av_read_frame(fc, pkt) >= 0) {
         if (pkt->stream_index == si && avcodec_send_packet(cc, pkt) >= 0) {
             while (avcodec_receive_frame(cc, fr) >= 0) {
-                if (!emit(gen, swr, cc, fr, buf, bufcap, cur_rate)) { result = 0; break; }
+                if (!emit(gen, swr, cc, fr, buf, bufcap, swr_out_rate, os, os_buf, os_cap, dop_pre_gain)) {
+                    result = 0;
+                    break;
+                }
                 av_frame_unref(fr);
             }
         }
@@ -196,15 +276,27 @@ static int decode_track(int gen, int pos, double seek,
     if (result == 1) {
         avcodec_send_packet(cc, NULL);
         while (result == 1 && avcodec_receive_frame(cc, fr) >= 0) {
-            if (!emit(gen, swr, cc, fr, buf, bufcap, cur_rate)) result = 0;
+            if (!emit(gen, swr, cc, fr, buf, bufcap, swr_out_rate, os, os_buf, os_cap, dop_pre_gain)) result = 0;
             av_frame_unref(fr);
         }
-        if (result == 1 && !emit(gen, swr, cc, NULL, buf, bufcap, cur_rate)) result = 0;
+        if (result == 1 && !emit(gen, swr, cc, NULL, buf, bufcap, swr_out_rate, os, os_buf, os_cap, dop_pre_gain)) result = 0;
+        if (result == 1 && os) {
+            int max_f = os_max_output_frames(os, 256);
+            if (max_f > *os_cap) {
+                float *nb = realloc(*os_buf, (size_t)max_f * (size_t)RING_BPF);
+                if (nb) { *os_buf = nb; *os_cap = max_f; }
+            }
+            if (*os_buf && *os_cap > 0) {
+                int nf = os_flush(os, *os_buf, *os_cap);
+                if (nf > 0 && !ring_write(gen, *os_buf, nf)) result = 0;
+            }
+        }
     }
 
 end:
     if (pkt) av_packet_unref(pkt);
     if (fr)  av_frame_unref(fr);
+    if (os)  os_destroy(os);
     if (swr) swr_free(&swr);
     if (cc)  avcodec_free_context(&cc);
     if (fc)  avformat_close_input(&fc);
@@ -220,6 +312,8 @@ void *decoder_main(void *arg) {
     AVFrame  *fr  = av_frame_alloc();
     uint8_t  *buf = NULL;
     int       bufcap = 0;
+    float    *os_buf = NULL;
+    int       os_cap = 0;
 
     for (;;) {
         pthread_mutex_lock(&g_eng.mu);
@@ -246,7 +340,7 @@ void *decoder_main(void *arg) {
             g_eng.dec_pos = pos;
             pthread_mutex_unlock(&g_eng.mu);
 
-            int r = decode_track(gen, pos, seek, pkt, fr, &buf, &bufcap);
+            int r = decode_track(gen, pos, seek, pkt, fr, &buf, &bufcap, &os_buf, &os_cap);
             seek = 0;
             if (r == 0) break;
             fails = r < 0 ? fails + 1 : 0;
@@ -263,6 +357,7 @@ void *decoder_main(void *arg) {
         }
     }
 
+    free(os_buf);
     free(buf);
     if (pkt) av_packet_free(&pkt);
     if (fr)  av_frame_free(&fr);

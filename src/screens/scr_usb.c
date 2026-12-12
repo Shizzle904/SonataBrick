@@ -6,6 +6,12 @@
 static const SDL_Color COL_BLUE = { 100, 175, 255, 255 };
 static const SDL_Color COL_ERR  = { 255, 100, 100, 255 };
 
+enum {
+    USBPOP_HOTPLUG = 201,
+    USBPOP_PRESET  = 202,
+    USBPOP_DIM_EQ  = 203
+};
+
 static void fmt_rate_khz(int hz, char *out, size_t n) {
     if (hz <= 0) { snprintf(out, n, "--"); return; }
     if ((hz % 1000) == 0) snprintf(out, n, "%d kHz", hz / 1000);
@@ -124,10 +130,10 @@ void draw_usb_audio(void) {
     snprintf(vals[1], sizeof(vals[1]), "%s", g_usb_cfg.enabled ? TR("开", "On") : TR("关", "Off"));
     snprintf(vals[2], sizeof(vals[2]), "%s", g_usb_cfg.hi_res_32bit ? TR("高位深直通 (32/24-bit)", "Hi-Res (32/24-bit)") : TR("标准 16-bit", "Standard 16-bit"));
     snprintf(vals[3], sizeof(vals[3]), "%s", g_usb_cfg.native_rate ? TR("原生自适应直通", "Native Adaptive") : TR("固定 48 kHz", "Fixed 48 kHz"));
-    snprintf(vals[4], sizeof(vals[4]), "%s", usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
+    snprintf(vals[4], sizeof(vals[4]), "%s  \xE2\x80\xBA", usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
     snprintf(vals[5], sizeof(vals[5]), "%s", ust.eq_enabled ? TR("开启", "On") : TR("直通关闭 (Bypass)", "Bypass"));
-    snprintf(vals[6], sizeof(vals[6]), "%s", ust.active_preset_name[0] ? ust.active_preset_name : TR("平直原声 (Flat)", "Flat"));
-    snprintf(vals[7], sizeof(vals[7]), "%s", usbaudio_link_dim_eq_label(g_usb_cfg.dim_eq_preset));
+    snprintf(vals[6], sizeof(vals[6]), "%s  \xE2\x80\xBA", ust.active_preset_name[0] ? ust.active_preset_name : TR("平直原声 (Flat)", "Flat"));
+    snprintf(vals[7], sizeof(vals[7]), "%s  \xE2\x80\xBA", usbaudio_link_dim_eq_label(g_usb_cfg.dim_eq_preset));
     snprintf(vals[8], sizeof(vals[8]), "%s", g_usb_cfg.auto_bypass_builtin_eq ? TR("自动旁路 (防叠加)", "Auto Bypass") : TR("允许双 EQ 叠加", "Allow Dual EQ"));
 
     int accent_flags[USB_OPT_COUNT] = {
@@ -147,8 +153,10 @@ void draw_usb_audio(void) {
                   sel ? WHITE : (accent_flags[i] ? ACCENT : DIM));
     }
 
-    draw_footer(TR("上下 选择   左右 / A 切换或查看详情   B 返回", "Up/Down Select   Left/Right/A Toggle   B Back"));
+    draw_footer(TR("上下 选择   A 弹出选择/开关   左右 快捷微调   B 返回",
+                   "Up/Down Select   A Open/Toggle   Left/Right Step   B Back"));
     draw_title_header(TR("USB 音频联动设置", "USB Audio Link"), "");
+    if (opt_popup_is_open()) opt_popup_draw();
 }
 
 void draw_usb_dac_detail(void) {
@@ -295,10 +303,33 @@ void open_usb_dac_detail(void) {
     scr = SCR_USB_DAC_DETAIL;
 }
 
-static void step_usb_audio_option(int opt, int d) {
+static void apply_usb_hotplug(int mode) {
+    char msg[96];
+    g_usb_cfg.hotplug_mode = mode;
+    settings_save();
+    snprintf(msg, sizeof(msg), TR("热插拔响应: %s", "Hotplug: %s"), usbaudio_link_hotplug_mode_label(mode));
+    ui_toast(msg);
+}
+
+static void apply_usb_preset(int idx) {
+    char msg[96];
+    if (usbaudio_link_select_preset(idx) == 0) {
+        snprintf(msg, sizeof(msg), TR("EQ 预设: %s", "EQ Preset: %s"), usbaudio_link_preset_name(idx));
+        ui_toast(msg);
+    }
+}
+
+static void apply_usb_dim_eq(int idx) {
+    char msg[96];
+    g_usb_cfg.dim_eq_preset = idx;
+    settings_save();
+    snprintf(msg, sizeof(msg), TR("暗夜自动切 EQ: %s", "Dim Auto EQ: %s"), usbaudio_link_dim_eq_label(idx));
+    ui_toast(msg);
+}
+
+static void step_usb_audio_option(int opt, int d, int is_a_press) {
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
-    char msg[96];
     switch (opt) {
     case 0: open_usb_dac_detail(); break;
     case 1:
@@ -324,12 +355,21 @@ static void step_usb_audio_option(int opt, int d) {
                                        : TR("采样率策略: 固定 48 kHz", "Sample Rate: Fixed 48 kHz"));
         break;
     case 4:
-        g_usb_cfg.hotplug_mode = (g_usb_cfg.hotplug_mode + d + USB_HOTPLUG_MODE_COUNT) % USB_HOTPLUG_MODE_COUNT;
-        settings_save();
-        snprintf(msg, sizeof(msg), TR("热插拔响应: %s", "Hotplug: %s"), usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
-        ui_toast(msg);
+        if (is_a_press) {
+            const char *opts[USB_HOTPLUG_MODE_COUNT];
+            for (int i = 0; i < USB_HOTPLUG_MODE_COUNT; i++) opts[i] = usbaudio_link_hotplug_mode_label(i);
+            opt_popup_open(USBPOP_HOTPLUG, TR("热插拔自动响应", "Hotplug Auto Action"),
+                           opts, USB_HOTPLUG_MODE_COUNT, g_usb_cfg.hotplug_mode);
+        } else {
+            apply_usb_hotplug((g_usb_cfg.hotplug_mode + d + USB_HOTPLUG_MODE_COUNT) % USB_HOTPLUG_MODE_COUNT);
+        }
         break;
     case 5:
+        if (!ust.eq_enabled && os_algo_meta(g_os_algo)->is_dsd) {
+            ui_toast(TR("DoP DSD 模式不支持叠加 USB EQ（请先切回 PCM）",
+                        "USB EQ blocked during DoP DSD (switch to PCM first)"));
+            break;
+        }
         if (usbaudio_link_set_eq_enabled(!ust.eq_enabled) == 0) {
             sync_builtin_eq_bypass();
             ui_toast(!ust.eq_enabled ? TR("USB 全局 EQ 已开启", "USB Global EQ On")
@@ -339,19 +379,27 @@ static void step_usb_audio_option(int opt, int d) {
     case 6: {
         int n = usbaudio_link_preset_count();
         if (n > 0) {
-            int next = (ust.active_preset_idx + d + n) % n;
-            if (usbaudio_link_select_preset(next) == 0) {
-                snprintf(msg, sizeof(msg), TR("EQ 预设: %s", "EQ Preset: %s"), usbaudio_link_preset_name(next));
-                ui_toast(msg);
+            if (is_a_press) {
+                const char *opts[OPT_POPUP_MAX];
+                int cnt = (n < OPT_POPUP_MAX) ? n : OPT_POPUP_MAX;
+                for (int i = 0; i < cnt; i++) opts[i] = usbaudio_link_preset_name(i);
+                opt_popup_open(USBPOP_PRESET, TR("选择 USB EQ 预设", "Select USB EQ Preset"),
+                               opts, cnt, ust.active_preset_idx);
+            } else {
+                apply_usb_preset((ust.active_preset_idx + d + n) % n);
             }
         }
         break;
     }
     case 7:
-        g_usb_cfg.dim_eq_preset = (g_usb_cfg.dim_eq_preset + d + USB_DIM_EQ_COUNT) % USB_DIM_EQ_COUNT;
-        settings_save();
-        snprintf(msg, sizeof(msg), TR("暗夜自动切 EQ: %s", "Dim Auto EQ: %s"), usbaudio_link_dim_eq_label(g_usb_cfg.dim_eq_preset));
-        ui_toast(msg);
+        if (is_a_press) {
+            const char *opts[USB_DIM_EQ_COUNT];
+            for (int i = 0; i < USB_DIM_EQ_COUNT; i++) opts[i] = usbaudio_link_dim_eq_label(i);
+            opt_popup_open(USBPOP_DIM_EQ, TR("暗夜模式自动切 EQ", "Dim Mode Auto EQ"),
+                           opts, USB_DIM_EQ_COUNT, g_usb_cfg.dim_eq_preset);
+        } else {
+            apply_usb_dim_eq((g_usb_cfg.dim_eq_preset + d + USB_DIM_EQ_COUNT) % USB_DIM_EQ_COUNT);
+        }
         break;
     case 8:
         g_usb_cfg.auto_bypass_builtin_eq = !g_usb_cfg.auto_bypass_builtin_eq;
@@ -365,14 +413,24 @@ static void step_usb_audio_option(int opt, int d) {
 }
 
 void usb_audio_press(int bt) {
+    if (opt_popup_is_open()) {
+        int tag = opt_popup_tag();
+        int chosen = -1;
+        if (opt_popup_press(bt, &chosen) == 1 && chosen >= 0) {
+            if (tag == USBPOP_HOTPLUG)     apply_usb_hotplug(chosen);
+            else if (tag == USBPOP_PRESET) apply_usb_preset(chosen);
+            else if (tag == USBPOP_DIM_EQ) apply_usb_dim_eq(chosen);
+        }
+        return;
+    }
     switch (bt) {
     case BT_UP:   g_usb_sel = (g_usb_sel + USB_OPT_COUNT - 1) % USB_OPT_COUNT; break;
     case BT_DOWN: g_usb_sel = (g_usb_sel + 1) % USB_OPT_COUNT; break;
     case BT_LEFT:
-        if (g_usb_sel > 0 && usbaudio_link_daemon_alive()) step_usb_audio_option(g_usb_sel, -1);
+        if (g_usb_sel > 0 && usbaudio_link_daemon_alive()) step_usb_audio_option(g_usb_sel, -1, 0);
         break;
     case BT_RIGHT:
-        if (g_usb_sel > 0 && usbaudio_link_daemon_alive()) step_usb_audio_option(g_usb_sel, 1);
+        if (g_usb_sel > 0 && usbaudio_link_daemon_alive()) step_usb_audio_option(g_usb_sel, 1, 0);
         break;
     case BT_A:
         if (!usbaudio_link_daemon_alive()) {
@@ -383,7 +441,7 @@ void usb_audio_press(int bt) {
                 ui_toast(TR("正在后台启动 UsbAudio 服务...", "Starting UsbAudio daemon..."));
             }
         } else {
-            step_usb_audio_option(g_usb_sel, 1);
+            step_usb_audio_option(g_usb_sel, 1, 1);
         }
         break;
     case BT_B:

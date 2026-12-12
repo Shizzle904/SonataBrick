@@ -29,14 +29,17 @@ trap finish EXIT
 
 CROSS_COMPILE="${CROSS_COMPILE:-$(ls /opt/*/bin/*-gcc 2>/dev/null | head -n1 | sed 's/gcc$//')}"
 [ -n "$CROSS_COMPILE" ] || { echo "No aarch64 cross compiler found in /opt"; exit 1; }
-CC="${CROSS_COMPILE}gcc"
-READELF="${CROSS_COMPILE}readelf"
+CC="$(command -v "${CROSS_COMPILE}gcc")"
+CXX="$(command -v "${CROSS_COMPILE}g++")"
+AR="$(command -v "${CROSS_COMPILE}ar")"
+RANLIB="$(command -v "${CROSS_COMPILE}ranlib")"
+READELF="$(command -v "${CROSS_COMPILE}readelf")"
 SYSROOT="$($CC -print-sysroot)"
-echo "Using $CC (sysroot $SYSROOT)"
+echo "Using $CC / $CXX (sysroot $SYSROOT)"
 
-DEPS=/work/build/deps; PREFIX=$DEPS/install
+DEPS=/work/build/deps; PREFIX=$DEPS/install; HOST_PREFIX=$DEPS/host_install
 ASSETS=/work/build/assets
-mkdir -p "$PREFIX" "$ASSETS/fonts" "$ASSETS/bin"
+mkdir -p "$PREFIX/include" "$PREFIX/lib" "$HOST_PREFIX/include" "$HOST_PREFIX/lib" "$ASSETS/fonts" "$ASSETS/bin"
 cd "$DEPS"
 
 fetch() {
@@ -44,7 +47,11 @@ fetch() {
   [ -s "$out" ] && return 0
   for u in "$@"; do
     echo "Downloading $u"
-    if curl -fL --retry 3 --connect-timeout 20 -o "$out.part" "$u" && [ -s "$out.part" ]; then mv "$out.part" "$out"; return 0; fi
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fL --retry 3 --connect-timeout 20 -o "$out.part" "$u" && [ -s "$out.part" ]; then mv "$out.part" "$out"; return 0; fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -q -O "$out.part" "$u" && [ -s "$out.part" ]; then mv "$out.part" "$out"; return 0; fi
+    fi
   done
   echo "!! Could not download $out"; return 1
 }
@@ -79,6 +86,63 @@ if [ ! -f "$PREFIX/lib/libavcodec.a" ] || [ "$(cat "$PREFIX/.ffstamp" 2>/dev/nul
    && make -j"$(nproc)" && make install) && echo "$FFSTAMP" > "$PREFIX/.ffstamp"
 fi
 
+# ---- libsoxr 0.1.3 (32-bit VHQ static, target + host) ----
+if [ ! -f "$PREFIX/lib/libsoxr.a" ] || [ ! -f "$HOST_PREFIX/lib/libsoxr.a" ]; then
+  if ! command -v cmake >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    echo "Installing cmake for libsoxr build..."
+    apt-get update -qq && apt-get install -y -qq cmake >/dev/null
+  fi
+  fetch soxr-0.1.3.tar.gz \
+        https://github.com/chirlu/soxr/archive/refs/tags/0.1.3.tar.gz \
+        https://sourceforge.net/projects/soxr/files/soxr-0.1.3-Source.tar.xz/download
+  unpack soxr-0.1.3.tar.gz soxr-0.1.3
+  # Fix cmake_minimum_required if modern cmake complains
+  sed -i 's/cmake_minimum_required([^)]*)/cmake_minimum_required(VERSION 3.5)/' soxr-0.1.3/CMakeLists.txt || true
+  if [ ! -f "$PREFIX/lib/libsoxr.a" ]; then
+    rm -rf soxr-build-arm && mkdir -p soxr-build-arm
+    (cd soxr-build-arm && cmake ../soxr-0.1.3 \
+       -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+       -DCMAKE_C_COMPILER="$CC" -DCMAKE_AR="$AR" -DCMAKE_RANLIB="$RANLIB" \
+       -DCMAKE_C_FLAGS="-O2 -fPIC" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+       -DBUILD_SHARED_LIBS=OFF -DWITH_OPENMP=OFF -DWITH_LSR_BINDINGS=OFF \
+       -DWITH_AVFFT=OFF -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF \
+       -DWITH_CR32=ON -DWITH_CR64=ON -DWITH_CR32S=OFF -DWITH_CR64S=OFF \
+     && make -j"$(nproc)" && make install)
+  fi
+  if [ ! -f "$HOST_PREFIX/lib/libsoxr.a" ] && command -v gcc >/dev/null 2>&1; then
+    rm -rf soxr-build-host && mkdir -p soxr-build-host
+    (cd soxr-build-host && cmake ../soxr-0.1.3 \
+       -DCMAKE_C_COMPILER=gcc -DCMAKE_C_FLAGS="-O2 -fPIC" -DCMAKE_INSTALL_PREFIX="$HOST_PREFIX" \
+       -DBUILD_SHARED_LIBS=OFF -DWITH_OPENMP=OFF -DWITH_LSR_BINDINGS=OFF \
+       -DWITH_AVFFT=OFF -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF \
+       -DWITH_CR32=ON -DWITH_CR64=ON -DWITH_CR32S=OFF -DWITH_CR64S=OFF \
+     && make -j"$(nproc)" && make install)
+  fi
+fi
+
+# ---- r8brain-free-src (header-only + PFFFT-Double NEON static lib, target + host) ----
+if [ ! -f "$PREFIX/lib/libr8brain.a" ] || [ ! -f "$HOST_PREFIX/lib/libr8brain.a" ]; then
+  fetch r8brain-free-src.tar.gz \
+        https://github.com/avaneev/r8brain-free-src/archive/refs/heads/master.tar.gz
+  unpack r8brain-free-src.tar.gz r8brain-free-src
+  rm -rf "$PREFIX/include/r8brain" "$HOST_PREFIX/include/r8brain"
+  mkdir -p "$PREFIX/include/r8brain" "$HOST_PREFIX/include/r8brain"
+  cp -a r8brain-free-src/*.h r8brain-free-src/*.inc r8brain-free-src/fft "$PREFIX/include/r8brain/"
+  cp -a r8brain-free-src/*.h r8brain-free-src/*.inc r8brain-free-src/fft "$HOST_PREFIX/include/r8brain/"
+  if [ ! -f "$PREFIX/lib/libr8brain.a" ]; then
+    "$CC" -O2 -DNDEBUG -fPIC -Ir8brain-free-src/fft \
+      -c r8brain-free-src/fft/pffft_double.c -o r8brain-free-src/pffft_double_arm.o
+    "$AR" rcs "$PREFIX/lib/libr8brain.a" r8brain-free-src/pffft_double_arm.o
+    "$RANLIB" "$PREFIX/lib/libr8brain.a"
+  fi
+  if [ ! -f "$HOST_PREFIX/lib/libr8brain.a" ] && command -v gcc >/dev/null 2>&1; then
+    gcc -O2 -DNDEBUG -fPIC -Ir8brain-free-src/fft \
+      -c r8brain-free-src/fft/pffft_double.c -o r8brain-free-src/pffft_double_host.o
+    ar rcs "$HOST_PREFIX/lib/libr8brain.a" r8brain-free-src/pffft_double_host.o
+    ranlib "$HOST_PREFIX/lib/libr8brain.a"
+  fi
+fi
+
 # ---- detect SDL_ttf.h include if needed ----
 EXTRA_SDL_CFLAGS=""
 if [ ! -f "$SYSROOT/usr/include/SDL2/SDL_ttf.h" ]; then
@@ -88,12 +152,21 @@ if [ ! -f "$SYSROOT/usr/include/SDL2/SDL_ttf.h" ]; then
   fi
 fi
 
-# ---- build app ----
+# ---- host unit test for decoupled oversampling module (when host g++ available) ----
 cd /work
+if [ -f /work/tests/test_oversample.c ] && command -v gcc >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1; then
+  echo "=== Running host test_oversample ==="
+  make HOST_CC=gcc HOST_CXX=g++ HOST_DEPS="$HOST_PREFIX" test_oversample
+  ./test_oversample
+  rm -f test_oversample
+fi
+
+# ---- build app ----
 if [ "${CLEAN:-0}" = "1" ]; then
   make clean
 fi
 make -j"$(nproc)" CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" DEPS="$PREFIX" EXTRA_CFLAGS="$EXTRA_SDL_CFLAGS"
+make CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" DEPS="$PREFIX" EXTRA_CFLAGS="$EXTRA_SDL_CFLAGS" test_oversample_arm
 cp vibe /tmp/vibe_usb
 
 echo "=== Binary inspection ==="
