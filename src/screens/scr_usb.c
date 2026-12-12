@@ -165,7 +165,7 @@ void draw_usb_dac_detail(void) {
         return;
     }
 
-    fill_round(S(28), S(72), W - S(56), S(142), S(14), cr, cg, cb, 255);
+    fill_round(S(28), S(72), W - S(56), S(168), S(14), cr, cg, cb, 255);
     char h1[160], h1r[64], h2[180], h3[180];
     snprintf(h1, sizeof(h1), TR("设备: %s", "Device: %s"), g_dac_detail.card_name[0] ? g_dac_detail.card_name : "USB Audio DAC");
     if (g_dac_detail.usbid[0]) snprintf(h1r, sizeof(h1r), "card %d \xC2\xB7 USB %s", g_dac_detail.card_index, g_dac_detail.usbid);
@@ -210,23 +210,45 @@ void draw_usb_dac_detail(void) {
     }
     draw_text(F_S, all_sr, S(48), S(180), W - S(96), 0, ACCENT);
 
+    char hid_line[320];
+    if (ust.hid_connected) {
+        if (ust.hid_last_key[0]) {
+            snprintf(hid_line, sizeof(hid_line),
+                     TR("HID 按键: 已连接 (%s \xC2\xB7 %s) \xC2\xB7 最近: %s",
+                        "HID Buttons: %s (%s) \xC2\xB7 Last: %s"),
+                     ust.hid_name[0] ? ust.hid_name : "USB HID",
+                     ust.hid_dev[0] ? ust.hid_dev : "event",
+                     ust.hid_last_key);
+        } else {
+            snprintf(hid_line, sizeof(hid_line),
+                     TR("HID 按键: 已连接 (%s \xC2\xB7 %s) \xC2\xB7 音量 / 1x暂停 2x下一曲 3x上一曲",
+                        "HID Buttons: %s (%s) \xC2\xB7 Vol / 1xPlay 2xNext 3xPrev"),
+                     ust.hid_name[0] ? ust.hid_name : "USB HID",
+                     ust.hid_dev[0] ? ust.hid_dev : "event");
+        }
+    } else {
+        snprintf(hid_line, sizeof(hid_line), "%s",
+                 TR("HID 按键: 未检测到 USB HID 按键接口", "HID Buttons: None detected"));
+    }
+    draw_text(F_S, hid_line, S(48), S(208), W - S(96), 0, ust.hid_connected ? COL_BLUE : DIM);
+
     char sec[96];
     snprintf(sec, sizeof(sec), TR("支持的全部播放格式与采样率 (共 %d 组 Altset)", "Supported Playback Formats (%d Altsets)"),
              g_dac_detail.num_altsets);
-    draw_text(F_S, sec, S(32), S(224), W - S(64), 0, GRAY);
+    draw_text(F_S, sec, S(32), S(248), W - S(64), 0, GRAY);
 
     const int vis = 4;
     if (g_dac_detail.num_altsets == 0) {
-        fill_round(S(28), S(258), W - S(56), S(80), S(12), cr, cg, cb, 255);
+        fill_round(S(28), S(278), W - S(56), S(80), S(12), cr, cg, cb, 255);
         draw_text(F_M, TR("未能从 /proc/asound/cardN/stream0 解析到 Altset 信息", "No Altset info in stream0"),
-                  W / 2, S(284), W - S(96), 1, DIM);
+                  W / 2, S(304), W - S(96), 1, DIM);
     } else {
         for (int r = 0; r < vis; r++) {
             int idx = g_dac_detail_scroll + r;
             if (idx >= g_dac_detail.num_altsets) break;
             const UsbDacAltset *a = &g_dac_detail.altsets[idx];
-            int cy = S(258) + r * S(112);
-            fill_round(S(28), cy, W - S(56), S(102), S(12), cr, cg, cb, 255);
+            int cy = S(278) + r * S(106);
+            fill_round(S(28), cy, W - S(56), S(98), S(12), cr, cg, cb, 255);
             char title[128], br_range[96] = "";
             int ch = (a->channels > 0) ? a->channels : 2;
             if (a->bit_depth > 0) {
@@ -254,7 +276,7 @@ void draw_usb_dac_detail(void) {
             draw_text(F_S, br_range, W - S(46), cy + S(16), S(320), 2, ACCENT);
             draw_text(F_S, rates_line, S(46), cy + S(56), W - S(96), 0, COL_BLUE);
         }
-        draw_scrollbar(W - S(12), S(258), vis * S(112) - S(10), (float)g_dac_detail_scroll, vis, g_dac_detail.num_altsets);
+        draw_scrollbar(W - S(12), S(278), vis * S(106) - S(8), (float)g_dac_detail_scroll, vis, g_dac_detail.num_altsets);
     }
     draw_footer(TR("上下 滚动   A 刷新硬件状态   B 返回", "Up/Down Scroll   A Refresh   B Back"));
     draw_title_header(TR("USB DAC 硬件详情", "USB DAC Details"), "");

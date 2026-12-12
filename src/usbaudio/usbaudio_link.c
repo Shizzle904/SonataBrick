@@ -147,6 +147,26 @@ static void parse_state_json_if_changed(int force) {
             }
         }
     }
+
+    g_usblink_state.hid_connected = 0;
+    g_usblink_state.hid_dev[0] = '\0';
+    g_usblink_state.hid_name[0] = '\0';
+    g_usblink_state.hid_last_key[0] = '\0';
+    v = cJSON_GetObjectItemCaseSensitive(root, "hid_connected");
+    if (cJSON_IsBool(v)) g_usblink_state.hid_connected = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) g_usblink_state.hid_connected = v->valueint ? 1 : 0;
+    v = cJSON_GetObjectItemCaseSensitive(root, "hid_dev");
+    if (cJSON_IsString(v) && v->valuestring) {
+        snprintf(g_usblink_state.hid_dev, sizeof(g_usblink_state.hid_dev), "%s", v->valuestring);
+    }
+    v = cJSON_GetObjectItemCaseSensitive(root, "hid_name");
+    if (cJSON_IsString(v) && v->valuestring) {
+        snprintf(g_usblink_state.hid_name, sizeof(g_usblink_state.hid_name), "%s", v->valuestring);
+    }
+    v = cJSON_GetObjectItemCaseSensitive(root, "hid_last_key");
+    if (cJSON_IsString(v) && v->valuestring) {
+        snprintf(g_usblink_state.hid_last_key, sizeof(g_usblink_state.hid_last_key), "%s", v->valuestring);
+    }
     cJSON_Delete(root);
 
     if (g_usblink_state.connected && g_usblink_state.card_index >= 1 &&
