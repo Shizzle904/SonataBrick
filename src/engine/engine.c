@@ -19,8 +19,10 @@ EngineState g_eng = {
     .out_rate            = DEFAULT_OUT_RATE,
     .out_format          = AUDIO_S16SYS,
     .out_bytes_per_frame = 4,
-    .ring_cap_frames     = RING_BYTES / 4,
-    .ring_wake_low       = (RING_BYTES / 4) / 4,
+    .out_hw_bits         = 16,
+    .out_direct_hw       = 0,
+    .ring_cap_frames     = RING_CAP_FRAMES,
+    .ring_wake_low       = RING_CAP_FRAMES / 4,
     .mu                  = PTHREAD_MUTEX_INITIALIZER,
     .dev_mu              = PTHREAD_MUTEX_INITIALIZER,
     .env_mu              = PTHREAD_MUTEX_INITIALIZER,
@@ -70,9 +72,12 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
     pthread_mutex_lock(&g_eng.mu);
     int bpf = g_eng.out_bytes_per_frame;
     SDL_AudioFormat fmt = g_eng.out_format;
+    int hw_bits = g_eng.out_hw_bits;
     int rate = g_eng.out_rate;
     int cap = g_eng.ring_cap_frames;
     int want = (bpf > 0) ? (len / bpf) : 0;
+    float *cb_f32 = g_eng.cb_f32_buf;
+    int cb_cap = g_eng.cb_f32_cap;
 
     int64_t period_us = (rate > 0) ? ((int64_t)want * 1000000LL / rate) : 40000LL;
     if (g_eng.dbg_last_us && t0 - g_eng.dbg_last_us > period_us * 3 / 2 && g_eng.dbg_grace <= 0) {
@@ -89,7 +94,8 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
     }
 
     int avail = (int)(g_eng.wr_pos - g_eng.rd_pos);
-    int n = (g_eng.paused || g_eng.audio_reopening) ? 0 : (avail < want ? avail : want);
+    int max_n = (cb_f32 && cb_cap > 0) ? (want < cb_cap ? want : cb_cap) : 0;
+    int n = (g_eng.paused || g_eng.audio_reopening) ? 0 : (avail < max_n ? avail : max_n);
     if (g_eng.dbg_grace > 0) {
         g_eng.dbg_grace--;
     } else if (!g_eng.paused && !g_eng.audio_reopening) {
@@ -101,7 +107,7 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
 
     int64_t rd_before = g_eng.rd_pos;
     if (n > 0) {
-        n = ring_read_locked(stream, n, bpf, cap);
+        n = ring_read_locked(cb_f32, n, cap);
     }
     if (n < want) {
         memset(stream + (size_t)n * (size_t)bpf, 0, (size_t)(want - n) * (size_t)bpf);
@@ -154,7 +160,9 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
     }
 
     float cur_rg_gain = 1.0f;
+    int src_needs_dither = 0;
     if (g_eng.cur_valid) {
+        src_needs_dither = g_eng.cur.needs_dither;
         ReplayGainMode m = engine_get_replaygain_mode();
         if (m == RG_TRACK && g_eng.cur.rg_track_gain > 0.01f) cur_rg_gain = g_eng.cur.rg_track_gain;
         else if (m == RG_ALBUM && g_eng.cur.rg_album_gain > 0.01f) cur_rg_gain = g_eng.cur.rg_album_gain;
@@ -167,7 +175,7 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
     pthread_mutex_unlock(&g_eng.mu);
 
     float target_gain = dsp_get_master_gain() * cur_rg_gain;
-    dsp_process_block(stream, n, fmt, target_gain, dsp_is_vu_enabled());
+    dsp_process_block(cb_f32, stream, n, fmt, hw_bits, target_gain, src_needs_dither, dsp_is_vu_enabled());
 }
 
 /* ---------- internal queue & transport helpers ---------- */
@@ -316,6 +324,7 @@ int engine_init(void) {
         pthread_mutex_lock(&g_eng.dev_mu);
         if (g_eng.dev) { SDL_CloseAudioDevice(g_eng.dev); g_eng.dev = 0; }
         pthread_mutex_unlock(&g_eng.dev_mu);
+        free(g_eng.cb_f32_buf); g_eng.cb_f32_buf = NULL; g_eng.cb_f32_cap = 0;
         free(g_eng.ring_buf); g_eng.ring_buf = NULL;
         free(g_eng.order);    g_eng.order = NULL;
         free(g_eng.base);     g_eng.base = NULL;
@@ -343,6 +352,7 @@ void engine_shutdown(void) {
     if (g_eng.dev) { SDL_CloseAudioDevice(g_eng.dev); g_eng.dev = 0; }
     pthread_mutex_unlock(&g_eng.dev_mu);
 
+    free(g_eng.cb_f32_buf); g_eng.cb_f32_buf = NULL; g_eng.cb_f32_cap = 0;
     free(g_eng.ring_buf); g_eng.ring_buf = NULL;
     free(g_eng.order);    g_eng.order = NULL;
     free(g_eng.base);     g_eng.base = NULL;

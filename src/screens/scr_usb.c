@@ -62,14 +62,17 @@ void draw_usb_audio(void) {
         snprintf(line1, sizeof(line1), "%s", TR("当前播放文件: 未在播放", "Source: Idle"));
     }
 
-    const char *fmt_s = ainfo.is_float ? "32-bit Float" : (ainfo.bit_depth == 32 ? "32-bit PCM" : "16-bit PCM");
+    const char *fmt_s = ainfo.is_float ? "32-bit Float"
+                      : (ainfo.hw_bit_depth == 32 ? "32-bit PCM"
+                      : (ainfo.hw_bit_depth == 24 ? "24-bit PCM" : "16-bit PCM"));
     const char *eq_s = (ust.daemon_alive && ust.eq_enabled) ? ust.active_preset_name : TR("已旁路", "Bypass");
     char out_sr_s[24];
     fmt_rate_khz(ainfo.sample_rate, out_sr_s, sizeof(out_sr_s));
     if (ainfo.using_usb) {
-        snprintf(line2, sizeof(line2), TR("输出链路: %s \xC2\xB7 %s %s \xC2\xB7 EQ: %s",
-                                          "Output: %s \xC2\xB7 %s %s \xC2\xB7 EQ: %s"),
-                 fmt_s, out_sr_s, g_usb_cfg.native_rate ? TR("原生直通", "Native") : TR("固定", "Fixed"), eq_s);
+        snprintf(line2, sizeof(line2), TR("输出链路: %s%s \xC2\xB7 %s %s \xC2\xB7 EQ: %s",
+                                          "Output: %s%s \xC2\xB7 %s %s \xC2\xB7 EQ: %s"),
+                 fmt_s, ainfo.direct_hw ? TR(" (hw直通)", " (hw)") : "",
+                 out_sr_s, g_usb_cfg.native_rate ? TR("原生", "Native") : TR("固定", "Fixed"), eq_s);
     } else {
         snprintf(line2, sizeof(line2), TR("输出链路: %s \xC2\xB7 %s \xC2\xB7 内置扬声器",
                                           "Output: %s \xC2\xB7 %s \xC2\xB7 Built-in Speaker"), fmt_s, out_sr_s);
@@ -119,8 +122,8 @@ void draw_usb_audio(void) {
         snprintf(vals[0], sizeof(vals[0]), "%s", TR("未接入外部 USB DAC", "No USB DAC Connected"));
     }
     snprintf(vals[1], sizeof(vals[1]), "%s", g_usb_cfg.enabled ? TR("开", "On") : TR("关", "Off"));
-    snprintf(vals[2], sizeof(vals[2]), "%s", g_usb_cfg.hi_res_32bit ? TR("32-bit 浮点直通", "32-bit Float") : TR("标准 16-bit", "Standard 16-bit"));
-    snprintf(vals[3], sizeof(vals[3]), "%s", g_usb_cfg.native_rate ? TR("原生自适应直通", "Native Adaptive") : TR("固定 44.1 kHz", "Fixed 44.1 kHz"));
+    snprintf(vals[2], sizeof(vals[2]), "%s", g_usb_cfg.hi_res_32bit ? TR("高位深直通 (32/24-bit)", "Hi-Res (32/24-bit)") : TR("标准 16-bit", "Standard 16-bit"));
+    snprintf(vals[3], sizeof(vals[3]), "%s", g_usb_cfg.native_rate ? TR("原生自适应直通", "Native Adaptive") : TR("固定 48 kHz", "Fixed 48 kHz"));
     snprintf(vals[4], sizeof(vals[4]), "%s", usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
     snprintf(vals[5], sizeof(vals[5]), "%s", ust.eq_enabled ? TR("开启", "On") : TR("直通关闭 (Bypass)", "Bypass"));
     snprintf(vals[6], sizeof(vals[6]), "%s", ust.active_preset_name[0] ? ust.active_preset_name : TR("平直原声 (Flat)", "Flat"));
@@ -304,13 +307,13 @@ static void step_usb_audio_option(int opt, int d) {
         apply_usb_audio_route(0);
         sync_builtin_eq_bypass();
         ui_toast(g_usb_cfg.enabled ? TR("USB 音频联动已开启", "USB Audio Link Enabled")
-                                   : TR("USB 音频联动已关闭 (回退 44.1kHz S16)", "USB Audio Link Disabled"));
+                                   : TR("USB 音频联动已关闭 (回退 48kHz S16)", "USB Audio Link Disabled"));
         break;
     case 2:
         g_usb_cfg.hi_res_32bit = !g_usb_cfg.hi_res_32bit;
         settings_save();
         if (g_usb_cfg.enabled && ust.connected) apply_usb_audio_route(0);
-        ui_toast(g_usb_cfg.hi_res_32bit ? TR("高位深管线: 32-bit 浮点直通", "Pipeline: 32-bit Float")
+        ui_toast(g_usb_cfg.hi_res_32bit ? TR("高位深管线: 32/24-bit 原生直通", "Pipeline: Hi-Res 32/24-bit")
                                         : TR("高位深管线: 标准 16-bit", "Pipeline: Standard 16-bit"));
         break;
     case 3:
@@ -318,7 +321,7 @@ static void step_usb_audio_option(int opt, int d) {
         settings_save();
         if (g_usb_cfg.enabled && ust.connected) apply_usb_audio_route(0);
         ui_toast(g_usb_cfg.native_rate ? TR("采样率策略: 原生自适应直通", "Sample Rate: Native Adaptive")
-                                       : TR("采样率策略: 固定 44.1 kHz", "Sample Rate: Fixed 44.1 kHz"));
+                                       : TR("采样率策略: 固定 48 kHz", "Sample Rate: Fixed 48 kHz"));
         break;
     case 4:
         g_usb_cfg.hotplug_mode = (g_usb_cfg.hotplug_mode + d + USB_HOTPLUG_MODE_COUNT) % USB_HOTPLUG_MODE_COUNT;

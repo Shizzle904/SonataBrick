@@ -365,6 +365,10 @@ void apply_usb_audio_route(int force_pause) {
         cfg.card_index = ust.card_index;
         cfg.hi_res_32bit = g_usb_cfg.hi_res_32bit;
         cfg.native_rate = g_usb_cfg.native_rate;
+        cfg.dac_fmt_mask = 0u;
+        if (ust.dac_fmt_mask & USBLINK_FMT_S16) cfg.dac_fmt_mask |= ENGINE_DAC_FMT_S16;
+        if (ust.dac_fmt_mask & USBLINK_FMT_S24) cfg.dac_fmt_mask |= ENGINE_DAC_FMT_S24;
+        if (ust.dac_fmt_mask & USBLINK_FMT_S32) cfg.dac_fmt_mask |= ENGINE_DAC_FMT_S32;
         int nr = ust.num_supported_rates;
         if (nr > ENGINE_MAX_USB_RATES) nr = ENGINE_MAX_USB_RATES;
         cfg.num_supported_rates = nr;

@@ -345,8 +345,11 @@ void draw_now(void) {
             char sr_s[24], badge[128];
             fmt_rate_khz(ainfo.sample_rate, sr_s, sizeof(sr_s));
             if (ainfo.using_usb) {
-                snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 %s \xC2\xB7 %s",
-                         ainfo.is_float ? "32-bit Float" : (ainfo.bit_depth == 32 ? "32-bit" : "16-bit"), sr_s);
+                const char *bd_s = ainfo.is_float ? "32-bit Float"
+                                 : (ainfo.hw_bit_depth == 32 ? "32-bit"
+                                 : (ainfo.hw_bit_depth == 24 ? "24-bit" : "16-bit"));
+                snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 %s%s \xC2\xB7 %s",
+                         bd_s, ainfo.direct_hw ? " hw" : "", sr_s);
                 draw_pill_badge(tx, pill_y, tw, badge, ACCENT,
                                 14, 42, 40, 210, ACCENT.r, ACCENT.g, ACCENT.b, 210);
             } else {

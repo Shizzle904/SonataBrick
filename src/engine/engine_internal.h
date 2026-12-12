@@ -10,8 +10,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define DEFAULT_OUT_RATE 44100
-#define RING_BYTES       (1 << 23)      /* 8 MB power-of-2 ring: 2M S16 or 1M F32/S32 frames */
+#define DEFAULT_OUT_RATE 48000          /* Matches Trimui Stock OS built-in PlaybackDmix 48 kHz */
+#define RING_BYTES       (1 << 23)      /* 8 MB power-of-2 ring: 1M stereo F32 frames */
+#define RING_BPF         8              /* Unified internal 32-bit float stereo (2 * sizeof(float)) */
+#define RING_CAP_FRAMES  (RING_BYTES / RING_BPF)
 #define MAXMARK          16
 #define RING_HISTORY     16384          /* played frames kept behind rd_pos for visualizer */
 #define EQ_BANDS         10
@@ -21,30 +23,36 @@ typedef struct {
     int     song;
     double  dur, offset;
     int     src_rate, src_bits, src_ch, src_kbps;
+    int     needs_dither;               /* 0 = untouched lossless int PCM <= hw_bits (bit-exact) */
     char    src_codec[24];
     float   rg_track_gain;
     float   rg_album_gain;
 } Mark;
 
 typedef struct {
-    double eq_mix;
-    double eq_pre_cur;
-    float  prev_gain;
-    float  sm_l;
-    float  sm_r;
-    float  dyn_floor_db;
-    float  dyn_peak_db;
-    double eq_z[2][EQ_BANDS][2];
+    double   eq_mix;
+    double   eq_pre_cur;
+    float    prev_gain;
+    float    sm_l;
+    float    sm_r;
+    float    dyn_floor_db;
+    float    dyn_peak_db;
+    uint32_t dither_rng;
+    double   eq_z[2][EQ_BANDS][2];
 } AudioDspState;
 
 typedef struct {
-    /* Ring buffer & active audio format (protected by mu) */
-    uint8_t          *ring_buf;
+    /* Unified F32 ring buffer & active SDL output format (protected by mu) */
+    float            *ring_buf;
+    float            *cb_f32_buf;       /* heap scratch buffer for audio_cb (avoids stack bloat) */
+    int               cb_f32_cap;
     int64_t           rd_pos;
     int64_t           wr_pos;
     int               out_rate;
     SDL_AudioFormat   out_format;
     int               out_bytes_per_frame;
+    int               out_hw_bits;      /* effective DAC bit depth: 16, 24, or 32 */
+    int               out_direct_hw;    /* 1 if opened via hw:N,0 */
     int               ring_cap_frames;
     int               ring_wake_low;
 
@@ -133,14 +141,15 @@ void  dsp_clear_vu(void);
 void  dsp_eq_rebuild_for_rate(int rate);
 float dsp_get_master_gain(void);
 int   dsp_is_vu_enabled(void);
-void  dsp_process_block(uint8_t *stream, int frames, SDL_AudioFormat fmt,
-                        float target_gain, int vu_enabled);
+void  dsp_process_block(const float *in_f32, uint8_t *out_stream, int frames,
+                        SDL_AudioFormat fmt, int hw_bits,
+                        float target_gain, int src_needs_dither, int vu_enabled);
 void  dsp_parse_replaygain_tags(struct AVFormatContext *fc, struct AVStream *st,
                                 float *out_track, float *out_album);
 
 /* ---- audio_ring.c ---- */
-int   ring_write(int gen, const uint8_t *s, int frames, int bpf);
-int   ring_read_locked(uint8_t *dst, int want_frames, int bpf, int cap);
+int   ring_write(int gen, const float *s, int frames);
+int   ring_read_locked(float *dst, int want_frames, int cap);
 int   ring_push_mark(int gen, const Mark *m_in);
 int   ring_try_seek_locked(double target_sec);
 

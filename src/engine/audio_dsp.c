@@ -59,6 +59,7 @@ static void dsp_state_zero_internal(void) {
     dsp_st.sm_r = 0.0f;
     dsp_st.dyn_floor_db = -38.0f;
     dsp_st.dyn_peak_db = -14.0f;
+    if (dsp_st.dither_rng == 0u) dsp_st.dither_rng = 0x2468ACE1u;
     memset(dsp_st.eq_z, 0, sizeof(dsp_st.eq_z));
 }
 
@@ -105,17 +106,15 @@ static void eq_rebuild_for_rate_locked(int rate) {
     while (next == cur || next == busy) next++;
 
     EqSet *e = &eq_sets[next];
-    double maxg = 0.0;
     int na = 0;
     for (int k = 0; k < EQ_BANDS; k++) {
         double g = (double)eq_gain[k];
         double freq = EQ_FREQ[k];
         if (freq >= (double)rate * 0.45) continue;
         if (fabs(g) < 0.05) continue;
-        if (g > maxg) maxg = g;
         double A = pow(10.0, g / 40.0);
         double w0 = 2.0 * M_PI * freq / (double)rate;
-        double al = sin(w0) / (2.0 * 1.41);
+        double al = sin(w0) / (2.0 * 1.4142135623730951);
         double c = cos(w0);
         double a0 = 1.0 + al / A;
         e->band_idx[na] = k;
@@ -128,7 +127,38 @@ static void eq_rebuild_for_rate_locked(int rate) {
     }
     e->n_active = na;
     e->rate = rate;
-    e->pre = pow(10.0, -maxg / 20.0);
+
+    /* Exact 96-point log-frequency sweep across active cascade to catch overlapping band peaks */
+    double max_db = 0.0;
+    if (na > 0) {
+        double f_hi = 20000.0;
+        if (f_hi > 0.48 * (double)rate) f_hi = 0.48 * (double)rate;
+        double log_min = log(20.0);
+        double log_max = log(f_hi > 20.0 ? f_hi : 20.0);
+        const int steps = 96;
+        for (int s = 0; s <= steps; s++) {
+            double f = exp(log_min + (log_max - log_min) * ((double)s / (double)steps));
+            double w = 2.0 * M_PI * f / (double)rate;
+            double cw1 = cos(w), sw1 = sin(w);
+            double cw2 = cos(2.0 * w), sw2 = sin(2.0 * w);
+            double mag2 = 1.0;
+            for (int k = 0; k < na; k++) {
+                const Biquad *q = &e->active_bq[k];
+                double nr = q->b0 + q->b1 * cw1 + q->b2 * cw2;
+                double ni = -q->b1 * sw1 - q->b2 * sw2;
+                double dr = 1.0 + q->a1 * cw1 + q->a2 * cw2;
+                double di = -q->a1 * sw1 - q->a2 * sw2;
+                double den = dr * dr + di * di;
+                if (den > 1e-24) mag2 *= (nr * nr + ni * ni) / den;
+            }
+            if (mag2 > 1.0) {
+                double db = 10.0 * log10(mag2);
+                if (db > max_db) max_db = db;
+            }
+        }
+        if (max_db > 18.0) max_db = 18.0;
+    }
+    e->pre = pow(10.0, -max_db / 20.0);
     __atomic_store_n(&eq_pub_idx, next, __ATOMIC_RELEASE);
 }
 
@@ -218,18 +248,31 @@ ReplayGainMode engine_get_replaygain_mode(void) {
     return (ReplayGainMode)__atomic_load_n(&rg_mode_val, __ATOMIC_RELAXED);
 }
 
-/* ---- P5: Single-pass fused DSP block processor ---- */
+/* ---- Single-pass fused DSP + TPDF-dithered output quantizer ---- */
 
-static inline double dsp_soft_clip(double x) {
-    if (x > 0.96) {
-        double d = (x - 0.96) / 0.04;
-        return 0.96 + 0.04 * (d / (1.0 + d));
-    }
-    if (x < -0.96) {
-        double d = (-0.96 - x) / 0.04;
-        return -0.96 - 0.04 * (d / (1.0 + d));
-    }
+static inline uint32_t dsp_xorshift32(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
     return x;
+}
+
+/* Triangular PDF dither in (-1.0, +1.0) LSB */
+static inline double dsp_tpdf_lsb(uint32_t *rng) {
+    double r1 = (double)(dsp_xorshift32(rng) & 0xFFFFu) * (1.0 / 65536.0);
+    double r2 = (double)(dsp_xorshift32(rng) & 0xFFFFu) * (1.0 / 65536.0);
+    return r1 - r2;
+}
+
+/* Transparent safety limiter: 0.0% distortion for |x| <= 0.995 (-0.043 dBFS),
+ * smooth tanh saturation into +/-1.0 for genuine overshoots / lossy ISPs. */
+static inline double dsp_soft_clip(double x) {
+    if (x <= 0.995 && x >= -0.995) return x;
+    double ax = fabs(x);
+    double y = 0.995 + 0.005 * tanh((ax - 0.995) / 0.005);
+    return (x < 0.0) ? -y : y;
 }
 
 static inline double dsp_eq_sample_64(const EqSet *e, int c, double x, double pre) {
@@ -246,35 +289,26 @@ static inline double dsp_eq_sample_64(const EqSet *e, int c, double x, double pr
     return x;
 }
 
-/* fmt_kind: 0 = F32SYS, 1 = S32SYS, 2 = S16SYS
- * eq_mode : 0 = off,    1 = steady, 2 = ramping
+/* fmt_kind: 0 = F32SYS, 1 = S32SYS (32-bit), 2 = S32SYS (24-bit dithered), 3 = S16SYS
+ * eq_mode : 0 = off,    1 = steady,          2 = ramping
  * Constant-folded by GCC -O2 into branch-free inner loops. */
-static inline void dsp_fused_loop(uint8_t *stream, int frames, int fmt_kind,
-                                  const EqSet *e, int eq_mode,
+static inline void dsp_fused_loop(const float *in_f32, uint8_t *out_stream, int frames,
+                                  int fmt_kind, const EqSet *e, int eq_mode,
                                   double target_mix, double target_pre,
                                   double mix_step, double pre_step,
                                   int gain_active, double g_cur, double g_step,
-                                  int vu_on, double *out_sl, double *out_sr) {
+                                  int apply_clip_dither, int vu_on,
+                                  double *out_sl, double *out_sr) {
     double sl = 0.0, sr = 0.0;
-    const double inv_s32 = 1.0 / 2147483648.0;
-    const double inv_s16 = 1.0 / 32768.0;
-    float   *sf = (float *)stream;
-    int32_t *si = (int32_t *)stream;
-    int16_t *ss = (int16_t *)stream;
+    float   *sf = (float *)out_stream;
+    int32_t *si = (int32_t *)out_stream;
+    int16_t *ss = (int16_t *)out_stream;
     double steady_pre = dsp_st.eq_pre_cur;
+    uint32_t rng = dsp_st.dither_rng ? dsp_st.dither_rng : 0x2468ACE1u;
 
     for (int i = 0; i < frames; i++) {
-        double dl, dr;
-        if (fmt_kind == 0) {
-            dl = (double)sf[i * 2];
-            dr = (double)sf[i * 2 + 1];
-        } else if (fmt_kind == 1) {
-            dl = (double)si[i * 2] * inv_s32;
-            dr = (double)si[i * 2 + 1] * inv_s32;
-        } else {
-            dl = (double)ss[i * 2] * inv_s16;
-            dr = (double)ss[i * 2 + 1] * inv_s16;
-        }
+        double dl = (double)in_f32[i * 2];
+        double dr = (double)in_f32[i * 2 + 1];
 
         if (eq_mode == 1) {
             dl = dsp_eq_sample_64(e, 0, dl, steady_pre);
@@ -303,8 +337,10 @@ static inline void dsp_fused_loop(uint8_t *stream, int frames, int fmt_kind,
             g_cur += g_step;
         }
 
-        dl = dsp_soft_clip(dl);
-        dr = dsp_soft_clip(dr);
+        if (apply_clip_dither) {
+            dl = dsp_soft_clip(dl);
+            dr = dsp_soft_clip(dr);
+        }
 
         if (vu_on) {
             sl += dl * dl;
@@ -315,51 +351,62 @@ static inline void dsp_fused_loop(uint8_t *stream, int frames, int fmt_kind,
             sf[i * 2]     = (float)dl;
             sf[i * 2 + 1] = (float)dr;
         } else if (fmt_kind == 1) {
-            double vl = dl * 2147483647.0;
-            double vr = dr * 2147483647.0;
-            si[i * 2]     = (int32_t)(vl > 2147483647.0 ? 2147483647 : vl < -2147483648.0 ? (-2147483647 - 1) : vl);
-            si[i * 2 + 1] = (int32_t)(vr > 2147483647.0 ? 2147483647 : vr < -2147483648.0 ? (-2147483647 - 1) : vr);
+            double vl = dl * 2147483648.0;
+            double vr = dr * 2147483648.0;
+            si[i * 2]     = (vl >= 2147483647.0) ? 2147483647 :
+                            (vl <= -2147483648.0) ? (-2147483647 - 1) : (int32_t)llrint(vl);
+            si[i * 2 + 1] = (vr >= 2147483647.0) ? 2147483647 :
+                            (vr <= -2147483648.0) ? (-2147483647 - 1) : (int32_t)llrint(vr);
+        } else if (fmt_kind == 2) {
+            double vl = dl * 8388608.0 + (apply_clip_dither ? dsp_tpdf_lsb(&rng) : 0.0);
+            double vr = dr * 8388608.0 + (apply_clip_dither ? dsp_tpdf_lsb(&rng) : 0.0);
+            long ql = lrint(vl);
+            long qr = lrint(vr);
+            if (ql > 8388607) ql = 8388607; else if (ql < -8388608) ql = -8388608;
+            if (qr > 8388607) qr = 8388607; else if (qr < -8388608) qr = -8388608;
+            si[i * 2]     = (int32_t)((uint32_t)ql << 8);
+            si[i * 2 + 1] = (int32_t)((uint32_t)qr << 8);
         } else {
-            double vl = dl * 32767.0;
-            double vr = dr * 32767.0;
-            ss[i * 2]     = (int16_t)(vl > 32767.0 ? 32767 : vl < -32768.0 ? -32768 : vl);
-            ss[i * 2 + 1] = (int16_t)(vr > 32767.0 ? 32767 : vr < -32768.0 ? -32768 : vr);
+            double vl = dl * 32768.0 + (apply_clip_dither ? dsp_tpdf_lsb(&rng) : 0.0);
+            double vr = dr * 32768.0 + (apply_clip_dither ? dsp_tpdf_lsb(&rng) : 0.0);
+            long ql = lrint(vl);
+            long qr = lrint(vr);
+            if (ql > 32767) ql = 32767; else if (ql < -32768) ql = -32768;
+            if (qr > 32767) qr = 32767; else if (qr < -32768) qr = -32768;
+            ss[i * 2]     = (int16_t)ql;
+            ss[i * 2 + 1] = (int16_t)qr;
         }
     }
+    dsp_st.dither_rng = rng;
     *out_sl = sl;
     *out_sr = sr;
 }
 
-static void dsp_vu_only_scan(const uint8_t *stream, int frames, SDL_AudioFormat fmt,
-                             double *out_sl, double *out_sr) {
-    double sl = 0.0, sr = 0.0;
-    if (fmt == AUDIO_F32SYS) {
-        const float *f = (const float *)stream;
-        for (int i = 0; i < frames; i++) {
-            double fl = (double)f[i * 2], fr = (double)f[i * 2 + 1];
-            sl += fl * fl; sr += fr * fr;
-        }
-    } else if (fmt == AUDIO_S32SYS) {
-        const int32_t *q = (const int32_t *)stream;
-        const double inv = 1.0 / 2147483648.0;
-        for (int i = 0; i < frames; i++) {
-            double fl = (double)q[i * 2] * inv, fr = (double)q[i * 2 + 1] * inv;
-            sl += fl * fl; sr += fr * fr;
-        }
+static void dsp_dispatch_fmt(const float *in_f32, uint8_t *out_stream, int frames,
+                             int fmt_kind, const EqSet *e, int eq_mode,
+                             double target_mix, double target_pre,
+                             double mix_step, double pre_step,
+                             int gain_active, double g0, double g_step,
+                             int apply_clip_dither, int vu_on,
+                             double *sl, double *sr) {
+    if (eq_mode == 0) {
+        dsp_fused_loop(in_f32, out_stream, frames, fmt_kind, e, 0,
+                       target_mix, target_pre, mix_step, pre_step,
+                       gain_active, g0, g_step, apply_clip_dither, vu_on, sl, sr);
+    } else if (eq_mode == 1) {
+        dsp_fused_loop(in_f32, out_stream, frames, fmt_kind, e, 1,
+                       target_mix, target_pre, mix_step, pre_step,
+                       gain_active, g0, g_step, apply_clip_dither, vu_on, sl, sr);
     } else {
-        const int16_t *s = (const int16_t *)stream;
-        const double inv = 1.0 / 32768.0;
-        for (int i = 0; i < frames; i++) {
-            double fl = (double)s[i * 2] * inv, fr = (double)s[i * 2 + 1] * inv;
-            sl += fl * fl; sr += fr * fr;
-        }
+        dsp_fused_loop(in_f32, out_stream, frames, fmt_kind, e, 2,
+                       target_mix, target_pre, mix_step, pre_step,
+                       gain_active, g0, g_step, apply_clip_dither, vu_on, sl, sr);
     }
-    *out_sl = sl;
-    *out_sr = sr;
 }
 
-void dsp_process_block(uint8_t *stream, int frames, SDL_AudioFormat fmt,
-                       float target_gain, int vu_enabled) {
+void dsp_process_block(const float *in_f32, uint8_t *out_stream, int frames,
+                       SDL_AudioFormat fmt, int hw_bits,
+                       float target_gain, int src_needs_dither, int vu_enabled) {
     if (__atomic_exchange_n(&dsp_reset_req, 0, __ATOMIC_ACQUIRE)) {
         dsp_state_zero_internal();
     }
@@ -405,68 +452,45 @@ void dsp_process_block(uint8_t *stream, int frames, SDL_AudioFormat fmt,
     float g0 = dsp_st.prev_gain;
     int gain_active = (fabsf(target_gain - 1.0f) > 0.0005f || fabsf(g0 - 1.0f) > 0.0005f);
     double g_step = (frames > 0) ? ((double)target_gain - (double)g0) / (double)frames : 0.0;
+    int apply_clip_dither = (eq_mode != 0 || gain_active || src_needs_dither) ? 1 : 0;
 
     double sl = 0.0, sr = 0.0;
-    if (frames > 0) {
-        if (eq_mode == 0 && !gain_active) {
-            if (vu_enabled) {
-                dsp_vu_only_scan(stream, frames, fmt, &sl, &sr);
-            }
-        } else {
-            int fmt_kind = (fmt == AUDIO_F32SYS) ? 0 : (fmt == AUDIO_S32SYS) ? 1 : 2;
-            if (fmt_kind == 0) {
-                if (eq_mode == 1) {
-                    dsp_fused_loop(stream, frames, 0, e, 1, target_mix, target_pre,
-                                   mix_step, pre_step, gain_active, (double)g0, g_step,
-                                   vu_enabled, &sl, &sr);
-                } else if (eq_mode == 2) {
-                    dsp_fused_loop(stream, frames, 0, e, 2, target_mix, target_pre,
-                                   mix_step, pre_step, gain_active, (double)g0, g_step,
-                                   vu_enabled, &sl, &sr);
-                } else {
-                    dsp_fused_loop(stream, frames, 0, e, 0, target_mix, target_pre,
-                                   mix_step, pre_step, gain_active, (double)g0, g_step,
-                                   vu_enabled, &sl, &sr);
-                }
-            } else if (fmt_kind == 1) {
-                if (eq_mode == 1) {
-                    dsp_fused_loop(stream, frames, 1, e, 1, target_mix, target_pre,
-                                   mix_step, pre_step, gain_active, (double)g0, g_step,
-                                   vu_enabled, &sl, &sr);
-                } else if (eq_mode == 2) {
-                    dsp_fused_loop(stream, frames, 1, e, 2, target_mix, target_pre,
-                                   mix_step, pre_step, gain_active, (double)g0, g_step,
-                                   vu_enabled, &sl, &sr);
-                } else {
-                    dsp_fused_loop(stream, frames, 1, e, 0, target_mix, target_pre,
-                                   mix_step, pre_step, gain_active, (double)g0, g_step,
-                                   vu_enabled, &sl, &sr);
-                }
-            } else {
-                if (eq_mode == 1) {
-                    dsp_fused_loop(stream, frames, 2, e, 1, target_mix, target_pre,
-                                   mix_step, pre_step, gain_active, (double)g0, g_step,
-                                   vu_enabled, &sl, &sr);
-                } else if (eq_mode == 2) {
-                    dsp_fused_loop(stream, frames, 2, e, 2, target_mix, target_pre,
-                                   mix_step, pre_step, gain_active, (double)g0, g_step,
-                                   vu_enabled, &sl, &sr);
-                } else {
-                    dsp_fused_loop(stream, frames, 2, e, 0, target_mix, target_pre,
-                                   mix_step, pre_step, gain_active, (double)g0, g_step,
-                                   vu_enabled, &sl, &sr);
-                }
-            }
+    if (frames > 0 && in_f32 && out_stream) {
+        int fmt_kind;
+        if (fmt == AUDIO_F32SYS) fmt_kind = 0;
+        else if (fmt == AUDIO_S32SYS) fmt_kind = (hw_bits == 24) ? 2 : 1;
+        else fmt_kind = 3;
 
-            /* End-of-block denormal flush (|z| < 1e-18) */
-            if (eq_mode != 0) {
-                int na = e->n_active;
-                for (int c = 0; c < 2; c++) {
-                    for (int k = 0; k < na; k++) {
-                        int b = e->band_idx[k];
-                        if (fabs(dsp_st.eq_z[c][b][0]) < 1e-18) dsp_st.eq_z[c][b][0] = 0.0;
-                        if (fabs(dsp_st.eq_z[c][b][1]) < 1e-18) dsp_st.eq_z[c][b][1] = 0.0;
-                    }
+        if (fmt_kind == 0) {
+            dsp_dispatch_fmt(in_f32, out_stream, frames, 0, e, eq_mode,
+                             target_mix, target_pre, mix_step, pre_step,
+                             gain_active, (double)g0, g_step, apply_clip_dither,
+                             vu_enabled, &sl, &sr);
+        } else if (fmt_kind == 1) {
+            dsp_dispatch_fmt(in_f32, out_stream, frames, 1, e, eq_mode,
+                             target_mix, target_pre, mix_step, pre_step,
+                             gain_active, (double)g0, g_step, apply_clip_dither,
+                             vu_enabled, &sl, &sr);
+        } else if (fmt_kind == 2) {
+            dsp_dispatch_fmt(in_f32, out_stream, frames, 2, e, eq_mode,
+                             target_mix, target_pre, mix_step, pre_step,
+                             gain_active, (double)g0, g_step, apply_clip_dither,
+                             vu_enabled, &sl, &sr);
+        } else {
+            dsp_dispatch_fmt(in_f32, out_stream, frames, 3, e, eq_mode,
+                             target_mix, target_pre, mix_step, pre_step,
+                             gain_active, (double)g0, g_step, apply_clip_dither,
+                             vu_enabled, &sl, &sr);
+        }
+
+        /* End-of-block denormal flush (|z| < 1e-18) */
+        if (eq_mode != 0) {
+            int na = e->n_active;
+            for (int c = 0; c < 2; c++) {
+                for (int k = 0; k < na; k++) {
+                    int b = e->band_idx[k];
+                    if (fabs(dsp_st.eq_z[c][b][0]) < 1e-18) dsp_st.eq_z[c][b][0] = 0.0;
+                    if (fabs(dsp_st.eq_z[c][b][1]) < 1e-18) dsp_st.eq_z[c][b][1] = 0.0;
                 }
             }
         }

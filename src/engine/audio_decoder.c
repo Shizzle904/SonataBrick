@@ -19,14 +19,15 @@
 #include <libswresample/swresample.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/mathematics.h>
+#include <libavutil/opt.h>
 
 static int emit(int gen, SwrContext *swr, AVCodecContext *cc, AVFrame *fr,
-                uint8_t **buf, int *cap, int cur_rate, int cur_bpf) {
+                uint8_t **buf, int *cap, int cur_rate) {
     int64_t delay = swr_get_delay(swr, cc->sample_rate);
     int n_in = fr ? fr->nb_samples : 0;
     int need = (int)av_rescale_rnd(delay + n_in, cur_rate, cc->sample_rate, AV_ROUND_UP) + 64;
     if (need > *cap) {
-        uint8_t *nb = realloc(*buf, (size_t)need * (size_t)cur_bpf);
+        uint8_t *nb = realloc(*buf, (size_t)need * (size_t)RING_BPF);
         if (!nb) return 0;
         *buf = nb;
         *cap = need;
@@ -34,7 +35,7 @@ static int emit(int gen, SwrContext *swr, AVCodecContext *cc, AVFrame *fr,
     uint8_t *o[1] = { *buf };
     int n = swr_convert(swr, o, need, fr ? (const uint8_t **)fr->extended_data : NULL, n_in);
     if (n <= 0) return 1;
-    return ring_write(gen, *buf, n, cur_bpf);
+    return ring_write(gen, (const float *)*buf, n);
 }
 
 static void format_codec_name(const AVCodec *codec, char out[24]) {
@@ -52,8 +53,7 @@ static int decode_track(int gen, int pos, double seek,
     char path[512];
     int song;
     EngineAudioConfig local_cfg;
-    int cur_rate, cur_bpf;
-    SDL_AudioFormat cur_fmt;
+    int cur_rate, cur_hw_bits;
 
     AVFormatContext *fc = NULL;
     AVCodecContext *cc = NULL;
@@ -73,8 +73,7 @@ static int decode_track(int gen, int pos, double seek,
     snprintf(path, sizeof(path), "%s", g_songs[song].path);
     local_cfg = g_eng.audio_cfg;
     cur_rate = g_eng.out_rate;
-    cur_fmt = g_eng.out_format;
-    cur_bpf = g_eng.out_bytes_per_frame;
+    cur_hw_bits = g_eng.out_hw_bits;
     pthread_mutex_unlock(&g_eng.mu);
 
     if (avformat_open_input(&fc, path, NULL, NULL) < 0) goto end;
@@ -121,19 +120,26 @@ static int decode_track(int gen, int pos, double seek,
 
         pthread_mutex_lock(&g_eng.mu);
         cur_rate = g_eng.out_rate;
-        cur_fmt = g_eng.out_format;
-        cur_bpf = g_eng.out_bytes_per_frame;
+        cur_hw_bits = g_eng.out_hw_bits;
         pthread_mutex_unlock(&g_eng.mu);
     }
 
-    enum AVSampleFormat av_out_fmt = AV_SAMPLE_FMT_S16;
-    if (cur_fmt == AUDIO_F32SYS) av_out_fmt = AV_SAMPLE_FMT_FLT;
-    else if (cur_fmt == AUDIO_S32SYS) av_out_fmt = AV_SAMPLE_FMT_S32;
-
+    /* Unified 32-bit float internal pipeline: preserves >0 dBFS inter-sample peaks
+     * into ReplayGain/EQ and avoids double 16-bit quantization. 16/24-bit integer
+     * PCM round-trips 100% bit-exact in IEEE-754 float. */
     av_channel_layout_default(&outl, 2);
-    if (swr_alloc_set_opts2(&swr, &outl, av_out_fmt, cur_rate,
-                            &cc->ch_layout, cc->sample_fmt, cc->sample_rate, 0, NULL) < 0 ||
-        swr_init(swr) < 0) {
+    if (swr_alloc_set_opts2(&swr, &outl, AV_SAMPLE_FMT_FLT, cur_rate,
+                            &cc->ch_layout, cc->sample_fmt, cc->sample_rate, 0, NULL) < 0) {
+        goto end;
+    }
+    if (cur_rate != cc->sample_rate) {
+        av_opt_set_sample_fmt(swr, "isf", AV_SAMPLE_FMT_FLTP, 0);
+        av_opt_set_int(swr, "filter_size", 64, 0);
+        av_opt_set_double(swr, "kaiser_beta", 12.0, 0);
+        av_opt_set_double(swr, "cutoff", 0.96, 0);
+        av_opt_set_int(swr, "exact_rational", 1, 0);
+    }
+    if (swr_init(swr) < 0) {
         goto end;
     }
 
@@ -154,6 +160,17 @@ static int decode_track(int gen, int pos, double seek,
     if (mk.src_bits <= 0 && codec && !strncmp(codec->name, "pcm_", 4)) {
         mk.src_bits = av_get_bits_per_sample(cc->codec_id);
     }
+    int is_lossless_int = (cc->sample_fmt == AV_SAMPLE_FMT_S16 ||
+                           cc->sample_fmt == AV_SAMPLE_FMT_S16P ||
+                           cc->sample_fmt == AV_SAMPLE_FMT_S32 ||
+                           cc->sample_fmt == AV_SAMPLE_FMT_S32P);
+    int eff_bits = mk.src_bits;
+    if (eff_bits <= 0 && is_lossless_int) {
+        eff_bits = (cc->sample_fmt == AV_SAMPLE_FMT_S16 || cc->sample_fmt == AV_SAMPLE_FMT_S16P) ? 16 : 24;
+    }
+    mk.needs_dither = (!is_lossless_int || cur_rate != cc->sample_rate ||
+                       cc->ch_layout.nb_channels != 2 || eff_bits > cur_hw_bits) ? 1 : 0;
+
     int64_t br = fc->bit_rate > 0 ? fc->bit_rate : cc->bit_rate;
     mk.src_kbps = (br > 0) ? (int)(br / 1000) : 0;
     format_codec_name(codec, mk.src_codec);
@@ -165,7 +182,7 @@ static int decode_track(int gen, int pos, double seek,
     while (result == 1 && av_read_frame(fc, pkt) >= 0) {
         if (pkt->stream_index == si && avcodec_send_packet(cc, pkt) >= 0) {
             while (avcodec_receive_frame(cc, fr) >= 0) {
-                if (!emit(gen, swr, cc, fr, buf, bufcap, cur_rate, cur_bpf)) { result = 0; break; }
+                if (!emit(gen, swr, cc, fr, buf, bufcap, cur_rate)) { result = 0; break; }
                 av_frame_unref(fr);
             }
         }
@@ -179,10 +196,10 @@ static int decode_track(int gen, int pos, double seek,
     if (result == 1) {
         avcodec_send_packet(cc, NULL);
         while (result == 1 && avcodec_receive_frame(cc, fr) >= 0) {
-            if (!emit(gen, swr, cc, fr, buf, bufcap, cur_rate, cur_bpf)) result = 0;
+            if (!emit(gen, swr, cc, fr, buf, bufcap, cur_rate)) result = 0;
             av_frame_unref(fr);
         }
-        if (result == 1 && !emit(gen, swr, cc, NULL, buf, bufcap, cur_rate, cur_bpf)) result = 0;
+        if (result == 1 && !emit(gen, swr, cc, NULL, buf, bufcap, cur_rate)) result = 0;
     }
 
 end:

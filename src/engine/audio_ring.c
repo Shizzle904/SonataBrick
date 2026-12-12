@@ -6,7 +6,7 @@
 #include <math.h>
 #include <string.h>
 
-int ring_write(int gen, const uint8_t *s, int frames, int bpf) {
+int ring_write(int gen, const float *s, int frames) {
     pthread_mutex_lock(&g_eng.mu);
     while (frames > 0) {
         if (gen != g_eng.generation || g_eng.quit || g_eng.audio_reopening) {
@@ -26,12 +26,12 @@ int ring_write(int gen, const uint8_t *s, int frames, int bpf) {
         int idx = (int)(g_eng.wr_pos & (cap - 1));
         int first = cap - idx;
         if (first > n) first = n;
-        memcpy(g_eng.ring_buf + (size_t)idx * (size_t)bpf, s, (size_t)first * (size_t)bpf);
+        memcpy(g_eng.ring_buf + (size_t)idx * 2u, s, (size_t)first * (size_t)RING_BPF);
         if (n > first) {
-            memcpy(g_eng.ring_buf, s + (size_t)first * (size_t)bpf, (size_t)(n - first) * (size_t)bpf);
+            memcpy(g_eng.ring_buf, s + (size_t)first * 2u, (size_t)(n - first) * (size_t)RING_BPF);
         }
         g_eng.wr_pos += n;
-        s += (size_t)n * (size_t)bpf;
+        s += (size_t)n * 2u;
         frames -= n;
     }
     pthread_mutex_unlock(&g_eng.mu);
@@ -39,14 +39,14 @@ int ring_write(int gen, const uint8_t *s, int frames, int bpf) {
 }
 
 /* g_eng.mu MUST be held */
-int ring_read_locked(uint8_t *dst, int want_frames, int bpf, int cap) {
+int ring_read_locked(float *dst, int want_frames, int cap) {
     if (want_frames <= 0 || !g_eng.ring_buf) return 0;
     int idx = (int)(g_eng.rd_pos & (cap - 1));
     int first = cap - idx;
     if (first > want_frames) first = want_frames;
-    memcpy(dst, g_eng.ring_buf + (size_t)idx * (size_t)bpf, (size_t)first * (size_t)bpf);
+    memcpy(dst, g_eng.ring_buf + (size_t)idx * 2u, (size_t)first * (size_t)RING_BPF);
     if (want_frames > first) {
-        memcpy(dst + (size_t)first * (size_t)bpf, g_eng.ring_buf, (size_t)(want_frames - first) * (size_t)bpf);
+        memcpy(dst + (size_t)first * 2u, g_eng.ring_buf, (size_t)(want_frames - first) * (size_t)RING_BPF);
     }
     g_eng.rd_pos += want_frames;
     return want_frames;
@@ -102,7 +102,7 @@ void engine_set_vis_sync(int ms) {
 int engine_peek(int16_t *out, int frames) {
     if (!out || frames <= 0) return 0;
     if (frames > 1024) frames = 1024;
-    uint8_t raw[1024 * 8];
+    float raw[1024 * 2];
 
     pthread_mutex_lock(&g_eng.mu);
     if (!g_eng.ring_buf || g_eng.audio_reopening) {
@@ -111,8 +111,6 @@ int engine_peek(int16_t *out, int frames) {
     }
     int rate = g_eng.out_rate;
     int cap = g_eng.ring_cap_frames;
-    int bpf = g_eng.out_bytes_per_frame;
-    SDL_AudioFormat fmt = g_eng.out_format;
     int vis_ms = __atomic_load_n(&g_eng.vis_sync_ms, __ATOMIC_RELAXED);
 
     int64_t pos = g_eng.rd_pos;
@@ -130,30 +128,19 @@ int engine_peek(int16_t *out, int frames) {
         int idx = (int)(pos & (cap - 1));
         int first = cap - idx;
         if (first > n) first = n;
-        uint8_t *dst = (fmt == AUDIO_S16SYS && bpf == 4) ? (uint8_t *)out : raw;
-        memcpy(dst, g_eng.ring_buf + (size_t)idx * (size_t)bpf, (size_t)first * (size_t)bpf);
+        memcpy(raw, g_eng.ring_buf + (size_t)idx * 2u, (size_t)first * (size_t)RING_BPF);
         if (n > first) {
-            memcpy(dst + (size_t)first * (size_t)bpf, g_eng.ring_buf, (size_t)(n - first) * (size_t)bpf);
+            memcpy(raw + (size_t)first * 2u, g_eng.ring_buf, (size_t)(n - first) * (size_t)RING_BPF);
         }
     } else {
         n = 0;
     }
     pthread_mutex_unlock(&g_eng.mu);
 
-    if (n <= 0 || (fmt == AUDIO_S16SYS && bpf == 4)) return n;
-    if (fmt == AUDIO_F32SYS) {
-        const float *f = (const float *)raw;
-        for (int i = 0; i < n; i++) {
-            float l = f[i * 2] * 32767.f, r = f[i * 2 + 1] * 32767.f;
-            out[i * 2]     = (int16_t)(l > 32767.f ? 32767 : l < -32768.f ? -32768 : l);
-            out[i * 2 + 1] = (int16_t)(r > 32767.f ? 32767 : r < -32768.f ? -32768 : r);
-        }
-    } else if (fmt == AUDIO_S32SYS) {
-        const int32_t *q = (const int32_t *)raw;
-        for (int i = 0; i < n; i++) {
-            out[i * 2]     = (int16_t)(q[i * 2] >> 16);
-            out[i * 2 + 1] = (int16_t)(q[i * 2 + 1] >> 16);
-        }
+    for (int i = 0; i < n; i++) {
+        float l = raw[i * 2] * 32768.f, r = raw[i * 2 + 1] * 32768.f;
+        out[i * 2]     = (int16_t)(l > 32767.f ? 32767 : l < -32768.f ? -32768 : (int)lrintf(l));
+        out[i * 2 + 1] = (int16_t)(r > 32767.f ? 32767 : r < -32768.f ? -32768 : (int)lrintf(r));
     }
     return n;
 }

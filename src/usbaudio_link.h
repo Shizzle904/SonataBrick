@@ -10,6 +10,10 @@ extern "C" {
 #define USBLINK_MAX_RATES     16
 #define USBLINK_MAX_ALTSETS   8
 
+#define USBLINK_FMT_S16       (1u << 0)
+#define USBLINK_FMT_S24       (1u << 1)
+#define USBLINK_FMT_S32       (1u << 2)
+
 typedef enum {
     USB_HOTPLUG_NONE = 0,
     USB_HOTPLUG_CONNECTED,
@@ -60,6 +64,7 @@ typedef struct {
     char   appdir[256];
     int    supported_rates[USBLINK_MAX_RATES];
     int    num_supported_rates;
+    unsigned int dac_fmt_mask; /* USBLINK_FMT_* bitmask from /proc/asound/cardN/stream0 */
 
     /* USB DAC HID button capture state */
     int    hid_connected;

@@ -4,6 +4,10 @@
 
 #define ENGINE_MAX_USB_RATES 16
 
+#define ENGINE_DAC_FMT_S16  (1u << 0)
+#define ENGINE_DAC_FMT_S24  (1u << 1)
+#define ENGINE_DAC_FMT_S32  (1u << 2)
+
 typedef struct {
     int    valid;      /* a track has actually started playing */
     int    song;       /* index into g_songs */
@@ -12,19 +16,22 @@ typedef struct {
 } Snap;
 
 typedef struct {
-    int use_usb;
-    int card_index;
-    int hi_res_32bit;
-    int native_rate;
-    int supported_rates[ENGINE_MAX_USB_RATES];
-    int num_supported_rates;
+    int          use_usb;
+    int          card_index;
+    int          hi_res_32bit;
+    int          native_rate;
+    int          supported_rates[ENGINE_MAX_USB_RATES];
+    int          num_supported_rates;
+    unsigned int dac_fmt_mask; /* ENGINE_DAC_FMT_* probed from /proc/asound/cardN/stream0 */
 } EngineAudioConfig;
 
 typedef struct {
     int  using_usb;
     int  card_index;
     int  sample_rate;
-    int  bit_depth;
+    int  bit_depth;      /* SDL transport bit depth (16 or 32) */
+    int  hw_bit_depth;   /* Effective DAC hardware bit depth (16, 24, or 32) */
+    int  direct_hw;      /* 1 = opened hw:N,0 directly (bypassing ALSA plug) */
     int  is_float;
     int  playing_valid;
     int  src_sample_rate;
