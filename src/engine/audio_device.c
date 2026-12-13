@@ -228,16 +228,16 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
             mask = ENGINE_DAC_FMT_S32 | ENGINE_DAC_FMT_S24 | ENGINE_DAC_FMT_S16;
         }
         if (cfg->hi_res_32bit) {
-            /* Prefer direct hw:N,0 S32_LE to bypass ALSA plug and keep usbeq sfmt==dfmt */
+            /* Auto-match DAC's highest supported bit depth (32 -> 24 -> 16):
+             * never force plughw S32->S16 truncation on 16-bit-only USB DACs. */
             if (mask & ENGINE_DAC_FMT_S32) {
+                /* Prefer direct hw:N,0 S32_LE to bypass ALSA plug and keep usbeq sfmt==dfmt */
                 cands[ncands++] = (OpenCand){ dev_hw, AUDIO_S32SYS, SDL_AUDIO_ALLOW_FORMAT_CHANGE, 32, 1 };
-            }
-            /* S24_3LE-only DAC: pack upper 24 bits via S32_LE over plughw (no F32 conversion) */
-            if (mask & ENGINE_DAC_FMT_S24) {
+                cands[ncands++] = (OpenCand){ dev_plug, AUDIO_S32SYS, 0, 32, 0 };
+            } else if (mask & ENGINE_DAC_FMT_S24) {
+                /* S24_3LE / S24_LE DAC: pack upper 24 bits via S32_LE over plughw (no F32 conversion) */
                 cands[ncands++] = (OpenCand){ dev_plug, AUDIO_S32SYS, 0, 24, 0 };
             }
-            /* Catch-all S32 over plughw if direct hw:N,0 failed */
-            cands[ncands++] = (OpenCand){ dev_plug, AUDIO_S32SYS, 0, 32, 0 };
             if (mask & ENGINE_DAC_FMT_S16) {
                 cands[ncands++] = (OpenCand){ dev_hw, AUDIO_S16SYS, SDL_AUDIO_ALLOW_FORMAT_CHANGE, 16, 1 };
             }

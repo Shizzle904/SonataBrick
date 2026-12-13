@@ -211,7 +211,7 @@ void draw_usb_audio(void) {
     const char *names[USB_OPT_COUNT] = {
         TR("USB DAC 硬件详情", "USB DAC Hardware Details"),
         TR("启用 USB 音频联动", "Enable USB Audio Link"),
-        TR("高位深音频管线", "Hi-Res Audio Pipeline"),
+        TR("位深音频管线", "Bit-Depth Pipeline"),
         TR("采样率策略 (USB/内置)", "Sample Rate Policy"),
         TR("热插拔自动响应 (USB/3.5mm)", "Hotplug Auto Action"),
         active_is_bi ? TR("内置声卡全局 EQ 开关", "Built-in Global EQ")
@@ -230,7 +230,18 @@ void draw_usb_audio(void) {
                  TR("当前内置直通 (24-bit 44.1~192k)", "Built-in Direct (24-bit 44.1-192k)"));
     }
     snprintf(vals[1], sizeof(vals[1]), "%s", g_usb_cfg.enabled ? TR("开", "On") : TR("关", "Off"));
-    snprintf(vals[2], sizeof(vals[2]), "%s", g_usb_cfg.hi_res_32bit ? TR("高位深直通 (32/24-bit)", "Hi-Res (32/24-bit)") : TR("标准 16-bit", "Standard 16-bit"));
+    {
+        unsigned int eff_mask = (ust.daemon_alive && ust.connected) ? ust.dac_fmt_mask : ust.builtin_fmt_mask;
+        const char *max_bd = (eff_mask & USBLINK_FMT_S32) ? "32-bit"
+                           : (eff_mask & USBLINK_FMT_S24) ? "24-bit"
+                           : (eff_mask & USBLINK_FMT_S16) ? "16-bit"
+                                                          : "32/24/16-bit";
+        if (g_usb_cfg.hi_res_32bit) {
+            snprintf(vals[2], sizeof(vals[2]), TR("自动匹配最高位深 (%s)", "Auto Max Bit-Depth (%s)"), max_bd);
+        } else {
+            snprintf(vals[2], sizeof(vals[2]), "%s", TR("强制 16-bit 兼容", "Force 16-bit Compat"));
+        }
+    }
     snprintf(vals[3], sizeof(vals[3]), "%s", g_usb_cfg.native_rate ? TR("原生自适应直通", "Native Adaptive") : TR("固定 48 kHz", "Fixed 48 kHz"));
     snprintf(vals[4], sizeof(vals[4]), "%s  \xE2\x80\xBA", usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
     snprintf(vals[5], sizeof(vals[5]), "%s", active_eq_on ? TR("开启", "On") : TR("直通关闭 (Bypass)", "Bypass"));
@@ -491,8 +502,8 @@ static void step_usb_audio_option(int opt, int d, int is_a_press) {
         g_usb_cfg.hi_res_32bit = !g_usb_cfg.hi_res_32bit;
         settings_save();
         apply_usb_audio_route(0);
-        ui_toast(g_usb_cfg.hi_res_32bit ? TR("高位深管线: 32/24-bit 原生直通", "Pipeline: Hi-Res 32/24-bit")
-                                        : TR("高位深管线: 标准 16-bit", "Pipeline: Standard 16-bit"));
+        ui_toast(g_usb_cfg.hi_res_32bit ? TR("位深管线: 自动匹配 DAC 最高位深", "Pipeline: Auto Max DAC Bit-Depth")
+                                        : TR("位深管线: 强制 16-bit 兼容", "Pipeline: Force 16-bit Compat"));
         break;
     case 3:
         g_usb_cfg.native_rate = !g_usb_cfg.native_rate;

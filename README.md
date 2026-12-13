@@ -116,7 +116,7 @@
 
 ## 📦 TrimUI Brick (Stock OS) 安装指南
 
-1. **下载与安装**：下载 Release 压缩包 `SonataBrick_v1.3.0.zip`，解压得到 `SonataBrick` 文件夹，完整复制到 TF 卡的 `/mnt/SDCARD/Apps/SonataBrick/`（使用内置声卡 24-bit 独占直通与独立 EQ 需安装 **`UsbAudioBrick >= v2.0.0`**）。
+1. **下载与安装**：下载 Release 压缩包 `SonataBrick_v1.3.1.zip`，解压得到 `SonataBrick` 文件夹，完整复制到 TF 卡的 `/mnt/SDCARD/Apps/SonataBrick/`（使用内置声卡 24-bit 独占直通与独立 EQ 需安装 **`UsbAudioBrick >= v2.0.0`**，推荐 **`v2.0.1+`**）。
 2. **放入音乐**：将音乐文件放入 `/mnt/SDCARD/Music/`，或直接在应用内开启 `MENU → 硬件与超采样 → USB 传歌模式 (MTP)` 连电脑直传。
 3. **字库回退**：自动按 `./fonts/font.otf` → `/mnt/SDCARD/Apps/SonataBrick/fonts/font.otf` → `/mnt/SDCARD/Apps/FileManager/res/DroidSansFallback.ttf` 顺序加载中文字库。
 

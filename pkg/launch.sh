@@ -6,6 +6,12 @@ export LD_LIBRARY_PATH="/usr/trimui/lib:$APPDIR/lib:$LD_LIBRARY_PATH"
 export SDL_NOMOUSE=1
 chmod +x ./vibe ./ctl.sh ./usbmusic.sh 2>/dev/null || true
 
+# Silence 115200-baud ttyS0 console printk (stock loglevel=8 causes 30-46ms IRQ-off
+# UART stalls on Wi-Fi xradio warnings, glitching USB DACs). dmesg stays intact.
+if [ -w /proc/sys/kernel/printk ]; then
+    echo "1 4 1 7" > /proc/sys/kernel/printk 2>/dev/null || true
+fi
+
 CTL=/tmp/vibe.ctl
 PIDF=/tmp/vibe.pid
 UIF=/tmp/vibe.ui

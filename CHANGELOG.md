@@ -1,5 +1,17 @@
 # 更新日志 (Changelog)
 
+## v1.3.1 (2026-12-13)
+
+### 修复与优化
+- **彻底消除开启 Wi-Fi 时 USB DAC 的间歇性轻微卡顿**：
+  - 实机定位根因为 TrimUI Brick 原厂内核默认以 `console=ttyS0,115200 loglevel=8` 启动，联网状态下 `xradio` Wi-Fi 驱动每 2～8 秒打印 ~500 字节 `<3>` 警告日志，导致 115200 波特率轮询串口关中断忙等长达 **30～46 ms**，抽空 USB EHCI/OHCI 等时 URB 队列。
+  - 在 `launch.sh` 启动 `vibe` 前自动将 `/proc/sys/kernel/printk` 设为 `1 4 1 7`（仅静默未接线的 `ttyS0` 串口输出，`dmesg` 内存日志与致命崩溃打印照常保留），实测 `xradio` 事件耗时由 ~45 ms 降至 <1 ms，60 秒连续播放实测 0 XRUN、最大抖动仅 0.67 ms。
+- **位深音频管线改为默认自动匹配 DAC 最高位深（`32 → 24 → 16-bit`）**：
+  - 修复此前开启高位深管线时无条件尝试 `plughw S32` 导致纯 16-bit USB DAC（如 KZ Acoustics M4）被迫走 `plughw S32 → S16` 截断链路的问题，现在按 DAC 硬件支持掩码严格依次匹配 `S32_LE → S24 → S16_LE`（纯 16-bit DAC 直接独占 `hw:N,0 S16_LE`）。
+  - 同步更新 USB 音频中心菜单文案为「位深音频管线 / 自动匹配最高位深 (32-bit / 24-bit / 16-bit)」。
+
+---
+
 ## v1.3.0 (2026-12-13)
 
 > **⚠️ 最低依赖说明**：内置声卡 24-bit 独占直通、设备绑定独立 EQ 与 3.5mm 热插拔联动需配套 **[UsbAudioBrick >= v2.0.0](https://github.com/Shizzle904/UsbAudioBrick/releases/tag/v2.0.0)**（依赖 `v2.0.0` 新增的全志 `sun50iw10-codec` `S24_LE` MSB 左对齐修复、`/tmp/usbeq_builtin_params.bin` 独立 SHM 与 `hp_plugged` 监听）。
