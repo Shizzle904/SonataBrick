@@ -35,6 +35,12 @@ void enter_bg(void) {
     menu_open = 0;
     bg = 1;
     if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
+    /* Release exclusive built-in audiocodec lock BEFORE MainUI restarts so desktop/games keep audio */
+    EngineAudioInfo ainfo;
+    engine_get_audio_info(&ainfo);
+    if (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT) {
+        apply_usb_audio_route(0);
+    }
     platform_leave_foreground();
     gfx_shutdown();
     artwork_cache_clear();
@@ -48,6 +54,12 @@ void leave_bg(void) {
     dirty = 1;
     menu_open = 0;
     platform_enter_foreground();
+    /* MainUI has exited before launch.sh ran: reclaim built-in exclusive direct route if not on USB DAC */
+    EngineAudioInfo ainfo;
+    engine_get_audio_info(&ainfo);
+    if (ainfo.out_route == ENGINE_ROUTE_DMIX) {
+        apply_usb_audio_route(0);
+    }
     scr = sn.valid ? SCR_NOW : SCR_GRID;
 }
 
@@ -346,13 +358,20 @@ void folder_ensure_loaded(const char *rel_dir) {
     snprintf(g_fent_dir, sizeof(g_fent_dir), "%s", want);
 }
 
-/* ============================ U8: USB Audio route & Dim EQ ============================ */
+/* ============================ U8: Audio route (USB / Built-in Direct / Bg Dmix) & Dim EQ ============================ */
+static int g_dim_eq_saved_is_builtin = 0;
+
 void sync_builtin_eq_bypass(void) {
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
+    EngineAudioInfo ainfo;
+    engine_get_audio_info(&ainfo);
+    int active_global_eq = (ainfo.out_route == ENGINE_ROUTE_USB)
+                           ? ust.eq_enabled
+                           : ust.builtin_eq_enabled;
     int bypass = (g_usb_cfg.auto_bypass_builtin_eq &&
                   usbaudio_link_is_eq_ready(&g_usb_cfg) &&
-                  ust.eq_enabled) ? 1 : 0;
+                  active_global_eq) ? 1 : 0;
     engine_set_eq_bypass(bypass);
 }
 
@@ -362,12 +381,14 @@ void apply_usb_audio_route(int force_pause) {
     EngineAudioConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     if (g_usb_cfg.enabled && ust.daemon_alive && ust.connected && ust.card_index >= 0) {
-        /* Safety: DSD bitstreams (Native or DoP) must never pass through ALSA EQ */
+        /* Priority 1: External USB DAC exclusive direct (PCM up to 384 kHz + Native DSD / DoP) */
         if (os_out_meta(g_os_out_mode)->is_dsd && ust.eq_enabled && !ust.sw_vol_fallback) {
-            usbaudio_link_set_eq_enabled(0);
+            usbaudio_link_set_eq_enabled_for(0, 0);
             ui_toast(TR("DSD 模式已自动旁路 USB EQ", "USB EQ auto-bypassed for DSD"));
         }
+        cfg.out_route = ENGINE_ROUTE_USB;
         cfg.use_usb = 1;
+        cfg.allow_dsd = 1;
         cfg.card_index = ust.card_index;
         cfg.hi_res_32bit = g_usb_cfg.hi_res_32bit;
         cfg.native_rate = g_usb_cfg.native_rate;
@@ -383,8 +404,35 @@ void apply_usb_audio_route(int force_pause) {
         if (nr > ENGINE_MAX_USB_RATES) nr = ENGINE_MAX_USB_RATES;
         cfg.num_supported_rates = nr;
         for (int i = 0; i < nr; i++) cfg.supported_rates[i] = ust.supported_rates[i];
+    } else if (!bg && ust.builtin_card_index >= 0) {
+        /* Priority 2: Built-in audiocodec foreground exclusive lossless direct (Route A: S24_LE, no DSD) */
+        cfg.out_route = ENGINE_ROUTE_BUILTIN_DIRECT;
+        cfg.use_usb = 0;
+        cfg.allow_dsd = 0;
+        cfg.card_index = ust.builtin_card_index;
+        cfg.hi_res_32bit = g_usb_cfg.hi_res_32bit;
+        cfg.native_rate = g_usb_cfg.native_rate;
+        cfg.sw_vol_fallback = 0;
+        cfg.oversample_out_mode = g_os_out_mode;
+        cfg.oversample_filter = g_os_filter;
+        cfg.oversample_mult = g_os_mult;
+        cfg.oversample_dsd_mode = OS_DSD_MODE_NATIVE;
+        cfg.oversample_headroom = g_os_headroom;
+        cfg.dac_fmt_mask = ust.builtin_fmt_mask ? ust.builtin_fmt_mask : (ENGINE_DAC_FMT_S16 | ENGINE_DAC_FMT_S24);
+        cfg.max_native_dsd_osr = 0;
+        int nr = ust.num_builtin_rates;
+        if (nr > ENGINE_MAX_USB_RATES) nr = ENGINE_MAX_USB_RATES;
+        cfg.num_supported_rates = nr;
+        for (int i = 0; i < nr; i++) cfg.supported_rates[i] = ust.builtin_rates[i];
+    } else {
+        /* Priority 3: Background PlaybackDmix fallback (shared with MainUI & games) */
+        cfg.out_route = ENGINE_ROUTE_DMIX;
+        cfg.use_usb = 0;
+        cfg.allow_dsd = 0;
+        cfg.card_index = -1;
     }
     engine_reconfigure_audio(&cfg, force_pause);
+    sync_builtin_eq_bypass();
 }
 
 void set_dim_mode_with_eq(int on) {
@@ -396,15 +444,18 @@ void set_dim_mode_with_eq(int on) {
             if (target_id) {
                 UsbLinkState ust;
                 usbaudio_link_get_state(&ust);
-                snprintf(g_dim_eq_saved_id, sizeof(g_dim_eq_saved_id), "%s", ust.active_preset_id);
-                if (usbaudio_link_select_preset_by_id(target_id) != 0) {
+                int is_bi = !ust.connected;
+                g_dim_eq_saved_is_builtin = is_bi;
+                snprintf(g_dim_eq_saved_id, sizeof(g_dim_eq_saved_id), "%s",
+                         is_bi ? ust.builtin_active_preset_id : ust.active_preset_id);
+                if (usbaudio_link_select_preset_by_id_for(is_bi, target_id) != 0) {
                     g_dim_eq_saved_id[0] = '\0';
                 }
             }
         }
     } else if (!on && was_dim) {
         if (usbaudio_link_daemon_alive() && g_dim_eq_saved_id[0]) {
-            usbaudio_link_select_preset_by_id(g_dim_eq_saved_id);
+            usbaudio_link_select_preset_by_id_for(g_dim_eq_saved_is_builtin, g_dim_eq_saved_id);
         }
         g_dim_eq_saved_id[0] = '\0';
     }

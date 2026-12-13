@@ -88,6 +88,22 @@ static void init_builtin_presets(void) {
     g_preset_count = USBLINK_MAX_PRESETS;
 }
 
+static void profile_default(LinkEqProfile *p, int enabled_def) {
+    memset(p, 0, sizeof(*p));
+    p->eq_enabled = enabled_def ? 1 : 0;
+    snprintf(p->active_preset_id, sizeof(p->active_preset_id), "flat");
+    p->eq_mode = EQ_MODE_GEQ;
+    p->auto_preamp = 1;
+    p->preamp_db = 0.0f;
+    for (int i = 0; i < USBLINK_MAX_BANDS; i++) {
+        p->bands[i].type = EQ_TYPE_PK;
+        p->bands[i].enabled = 1;
+        p->bands[i].freq_hz = DEFAULT_FREQS[i];
+        p->bands[i].gain_db = 0.0f;
+        p->bands[i].q = 1.414f;
+    }
+}
+
 static void settings_default(LinkSettings *s) {
     memset(s, 0, sizeof(*s));
     s->vol_curve = 0;
@@ -104,6 +120,7 @@ static void settings_default(LinkSettings *s) {
         s->bands[i].gain_db = 0.0f;
         s->bands[i].q = 1.414f;
     }
+    profile_default(&s->builtin_eq, 0);
 }
 
 void usbaudio_eq_init(void) {
@@ -192,14 +209,25 @@ static void sync_preset_label_to_state(void) {
     g_usblink_state.active_preset_idx = idx;
     snprintf(g_usblink_state.active_preset_name, sizeof(g_usblink_state.active_preset_name),
              "%s", usbaudio_eq_localized_preset_name(idx));
+
+    g_usblink_state.builtin_eq_enabled = g_settings.builtin_eq.eq_enabled ? 1 : 0;
+    snprintf(g_usblink_state.builtin_active_preset_id, sizeof(g_usblink_state.builtin_active_preset_id),
+             "%s", g_settings.builtin_eq.active_preset_id);
+    int bidx = find_preset_index_by_id(g_settings.builtin_eq.active_preset_id);
+    g_usblink_state.builtin_active_preset_idx = bidx;
+    snprintf(g_usblink_state.builtin_active_preset_name, sizeof(g_usblink_state.builtin_active_preset_name),
+             "%s", usbaudio_eq_localized_preset_name(bidx));
 }
 
 void usbaudio_eq_load_presets_if_changed(int force) {
     if (!g_usblink_state.appdir[0]) return;
     char path[320];
-    snprintf(path, sizeof(path), "%s/presets.json", g_usblink_state.appdir);
+    snprintf(path, sizeof(path), "%s/eq_presets.json", g_usblink_state.appdir);
     struct stat st;
-    if (stat(path, &st) != 0) return;
+    if (stat(path, &st) != 0) {
+        snprintf(path, sizeof(path), "%s/presets.json", g_usblink_state.appdir);
+        if (stat(path, &st) != 0) return;
+    }
     if (!force && usblink_stamp_matches(&g_presets_stamp, &st)) return;
     usblink_stamp_set(&g_presets_stamp, &st);
 
@@ -287,53 +315,79 @@ void usbaudio_eq_load_settings_if_changed(int force) {
     if (cJSON_IsNumber(v)) g_settings.preamp_db = usblink_clamp_f((float)v->valuedouble, -15.0f, 6.0f);
     bands_from_json(cJSON_GetObjectItemCaseSensitive(root, "bands"), g_settings.bands);
 
+    cJSON *bi = cJSON_GetObjectItemCaseSensitive(root, "builtin_eq");
+    if (cJSON_IsObject(bi)) {
+        v = cJSON_GetObjectItemCaseSensitive(bi, "eq_enabled");
+        if (cJSON_IsBool(v)) g_settings.builtin_eq.eq_enabled = cJSON_IsTrue(v) ? 1 : 0;
+        else if (cJSON_IsNumber(v)) g_settings.builtin_eq.eq_enabled = v->valueint ? 1 : 0;
+        v = cJSON_GetObjectItemCaseSensitive(bi, "active_preset_id");
+        if (cJSON_IsString(v) && v->valuestring) {
+            snprintf(g_settings.builtin_eq.active_preset_id, sizeof(g_settings.builtin_eq.active_preset_id), "%s", v->valuestring);
+        }
+        v = cJSON_GetObjectItemCaseSensitive(bi, "eq_mode");
+        if (cJSON_IsNumber(v)) g_settings.builtin_eq.eq_mode = v->valueint ? EQ_MODE_PEQ : EQ_MODE_GEQ;
+        v = cJSON_GetObjectItemCaseSensitive(bi, "auto_preamp");
+        if (cJSON_IsBool(v)) g_settings.builtin_eq.auto_preamp = cJSON_IsTrue(v) ? 1 : 0;
+        else if (cJSON_IsNumber(v)) g_settings.builtin_eq.auto_preamp = v->valueint ? 1 : 0;
+        v = cJSON_GetObjectItemCaseSensitive(bi, "preamp_db");
+        if (cJSON_IsNumber(v)) g_settings.builtin_eq.preamp_db = usblink_clamp_f((float)v->valuedouble, -15.0f, 6.0f);
+        bands_from_json(cJSON_GetObjectItemCaseSensitive(bi, "bands"), g_settings.builtin_eq.bands);
+    }
+
     cJSON_Delete(root);
     sync_preset_label_to_state();
+}
+
+static int write_profile_shm(const char *shm_path, int enabled, int eq_mode,
+                             int auto_preamp, float preamp_db,
+                             const UsbEqBand *bands, int preserve_sw_vol) {
+    int fd = open(shm_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size != sizeof(UsbEqShm)) {
+        if (ftruncate(fd, (off_t)sizeof(UsbEqShm)) != 0) {
+            close(fd);
+            return 0;
+        }
+    }
+    void *p = mmap(NULL, sizeof(UsbEqShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return 0;
+
+    UsbEqShm *dst = (UsbEqShm *)p;
+    int is_init = (dst->magic == USBEQ_MAGIC && dst->abi_ver == USBEQ_ABI_VER);
+    uint32_t next_ver = is_init ? (dst->version + 1) : 1;
+    dst->magic = USBEQ_MAGIC;
+    dst->abi_ver = USBEQ_ABI_VER;
+    dst->enabled = enabled ? 1 : 0;
+    dst->eq_mode = eq_mode;
+    dst->auto_preamp = auto_preamp ? 1 : 0;
+    dst->num_bands = USBLINK_MAX_BANDS;
+    dst->preamp_db = usblink_clamp_f(preamp_db, -15.0f, 6.0f);
+    for (int i = 0; i < USBLINK_MAX_BANDS; i++) {
+        dst->bands[i] = bands[i];
+    }
+    if (!preserve_sw_vol || !is_init) {
+        dst->sw_vol_active = 0;
+        dst->sw_vol_gain = 1.0f;
+    }
+    __sync_synchronize();
+    dst->version = next_ver;
+    munmap(dst, sizeof(UsbEqShm));
+    return 1;
 }
 
 static int save_app_settings_and_shm(void) {
     int shm_ok = 0;
     int file_ok = 1;
-    /* 1. Write /tmp/usbeq_params.bin immediately for zero-latency live EQ switch */
-    int fd = open(USBEQ_SHM_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd >= 0) {
-        struct stat st;
-        if (fstat(fd, &st) != 0 || (size_t)st.st_size != sizeof(UsbEqShm)) {
-            if (ftruncate(fd, (off_t)sizeof(UsbEqShm)) != 0) {
-                close(fd);
-                fd = -1;
-            }
-        }
-    }
-    if (fd >= 0) {
-        void *p = mmap(NULL, sizeof(UsbEqShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);
-        if (p != MAP_FAILED) {
-            UsbEqShm *dst = (UsbEqShm *)p;
-            int is_init = (dst->magic == USBEQ_MAGIC && dst->abi_ver == USBEQ_ABI_VER);
-            uint32_t next_ver = is_init ? (dst->version + 1) : 1;
-            dst->magic = USBEQ_MAGIC;
-            dst->abi_ver = USBEQ_ABI_VER;
-            dst->enabled = g_settings.eq_enabled ? 1 : 0;
-            dst->eq_mode = g_settings.eq_mode;
-            dst->auto_preamp = g_settings.auto_preamp ? 1 : 0;
-            dst->num_bands = USBLINK_MAX_BANDS;
-            dst->preamp_db = usblink_clamp_f(g_settings.preamp_db, -15.0f, 6.0f);
-            for (int i = 0; i < USBLINK_MAX_BANDS; i++) {
-                dst->bands[i] = g_settings.bands[i];
-            }
-            if (!is_init) {
-                dst->sw_vol_active = 0;
-                dst->sw_vol_gain = 1.0f;
-            }
-            __sync_synchronize();
-            dst->version = next_ver;
-            munmap(dst, sizeof(UsbEqShm));
-            shm_ok = 1;
-        }
-    }
+    /* 1. Write BOTH device-bound SHM files for zero-latency live EQ updates */
+    shm_ok |= write_profile_shm(USBEQ_SHM_PATH, g_settings.eq_enabled, g_settings.eq_mode,
+                                g_settings.auto_preamp, g_settings.preamp_db, g_settings.bands, 1);
+    shm_ok |= write_profile_shm(USBEQ_BUILTIN_SHM_PATH, g_settings.builtin_eq.eq_enabled,
+                                g_settings.builtin_eq.eq_mode, g_settings.builtin_eq.auto_preamp,
+                                g_settings.builtin_eq.preamp_db, g_settings.builtin_eq.bands, 0);
 
-    /* 2. Persist to <appdir>/settings.json so UsbAudioBrick UI stays in sync */
+    /* 2. Persist both USB & built-in EQ profiles to <appdir>/settings.json */
     if (g_usblink_state.appdir[0]) {
         char path[320];
         snprintf(path, sizeof(path), "%s/settings.json", g_usblink_state.appdir);
@@ -346,6 +400,16 @@ static int save_app_settings_and_shm(void) {
         cJSON_AddBoolToObject(root, "auto_preamp", g_settings.auto_preamp ? 1 : 0);
         cJSON_AddNumberToObject(root, "preamp_db", (double)g_settings.preamp_db);
         cJSON_AddItemToObject(root, "bands", bands_to_json(g_settings.bands));
+
+        cJSON *bi = cJSON_CreateObject();
+        cJSON_AddBoolToObject(bi, "eq_enabled", g_settings.builtin_eq.eq_enabled ? 1 : 0);
+        cJSON_AddStringToObject(bi, "active_preset_id", g_settings.builtin_eq.active_preset_id);
+        cJSON_AddNumberToObject(bi, "eq_mode", g_settings.builtin_eq.eq_mode);
+        cJSON_AddBoolToObject(bi, "auto_preamp", g_settings.builtin_eq.auto_preamp ? 1 : 0);
+        cJSON_AddNumberToObject(bi, "preamp_db", (double)g_settings.builtin_eq.preamp_db);
+        cJSON_AddItemToObject(bi, "bands", bands_to_json(g_settings.builtin_eq.bands));
+        cJSON_AddItemToObject(root, "builtin_eq", bi);
+
         char *out = cJSON_Print(root);
         cJSON_Delete(root);
         if (out) {
@@ -374,34 +438,53 @@ const char *usbaudio_link_preset_name(int idx) {
     return usbaudio_eq_localized_preset_name(idx);
 }
 
-int usbaudio_link_set_eq_enabled(int enabled) {
+int usbaudio_link_set_eq_enabled_for(int is_builtin, int enabled) {
     if (!g_usblink_state.daemon_alive) return -1;
-    g_settings.eq_enabled = enabled ? 1 : 0;
+    if (is_builtin) g_settings.builtin_eq.eq_enabled = enabled ? 1 : 0;
+    else g_settings.eq_enabled = enabled ? 1 : 0;
     return save_app_settings_and_shm();
 }
 
-int usbaudio_link_select_preset(int preset_idx) {
+int usbaudio_link_select_preset_for(int is_builtin, int preset_idx) {
     if (!g_usblink_state.daemon_alive) return -1;
     if (preset_idx < 0 || preset_idx >= g_preset_count) return -1;
     const LinkPreset *p = &g_presets[preset_idx];
-    snprintf(g_settings.active_preset_id, sizeof(g_settings.active_preset_id), "%s", p->id);
-    g_settings.eq_mode = p->eq_mode;
-    g_settings.auto_preamp = p->auto_preamp;
-    g_settings.preamp_db = p->preamp_db;
-    for (int i = 0; i < USBLINK_MAX_BANDS; i++) {
-        g_settings.bands[i] = p->bands[i];
+    if (is_builtin) {
+        snprintf(g_settings.builtin_eq.active_preset_id, sizeof(g_settings.builtin_eq.active_preset_id), "%s", p->id);
+        g_settings.builtin_eq.eq_mode = p->eq_mode;
+        g_settings.builtin_eq.auto_preamp = p->auto_preamp;
+        g_settings.builtin_eq.preamp_db = p->preamp_db;
+        for (int i = 0; i < USBLINK_MAX_BANDS; i++) g_settings.builtin_eq.bands[i] = p->bands[i];
+    } else {
+        snprintf(g_settings.active_preset_id, sizeof(g_settings.active_preset_id), "%s", p->id);
+        g_settings.eq_mode = p->eq_mode;
+        g_settings.auto_preamp = p->auto_preamp;
+        g_settings.preamp_db = p->preamp_db;
+        for (int i = 0; i < USBLINK_MAX_BANDS; i++) g_settings.bands[i] = p->bands[i];
     }
     return save_app_settings_and_shm();
 }
 
-int usbaudio_link_select_preset_by_id(const char *preset_id) {
+int usbaudio_link_select_preset_by_id_for(int is_builtin, const char *preset_id) {
     if (!preset_id || !preset_id[0]) return -1;
     for (int i = 0; i < g_preset_count; i++) {
         if (strcmp(g_presets[i].id, preset_id) == 0) {
-            return usbaudio_link_select_preset(i);
+            return usbaudio_link_select_preset_for(is_builtin, i);
         }
     }
     return -1;
+}
+
+int usbaudio_link_set_eq_enabled(int enabled) {
+    return usbaudio_link_set_eq_enabled_for(!g_usblink_state.connected, enabled);
+}
+
+int usbaudio_link_select_preset(int preset_idx) {
+    return usbaudio_link_select_preset_for(!g_usblink_state.connected, preset_idx);
+}
+
+int usbaudio_link_select_preset_by_id(const char *preset_id) {
+    return usbaudio_link_select_preset_by_id_for(!g_usblink_state.connected, preset_id);
 }
 
 const char *usbaudio_link_dim_eq_preset_id(int mode) {

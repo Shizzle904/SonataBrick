@@ -56,10 +56,18 @@ static int emit(int gen, SwrContext *swr, AVCodecContext *cc, AVFrame *fr,
     return ring_write(gen, *os_buf, n_out);
 }
 
-static void format_codec_name(const AVCodec *codec, char out[24]) {
+static void format_codec_name(const AVCodec *codec, const AVFormatContext *fc, char out[24]) {
     const char *nm = (codec && codec->name) ? codec->name : "AUDIO";
-    if (!strncmp(nm, "pcm_", 4)) nm = "PCM";
+    if (!strncmp(nm, "dsd_", 4)) nm = "DSD";
+    else if (!strncmp(nm, "pcm_", 4)) {
+        const char *fn = (fc && fc->iformat && fc->iformat->name) ? fc->iformat->name : "";
+        if (strstr(fn, "wav")) nm = "WAV";
+        else if (strstr(fn, "aiff")) nm = "AIFF";
+        else nm = "PCM";
+    }
     else if (!strncmp(nm, "mp3", 3)) nm = "MP3";
+    else if (!strcmp(nm, "vorbis")) nm = "OGG";
+    else if (!strcmp(nm, "wavpack")) nm = "WV";
     size_t i = 0;
     for (; nm[i] && i < 23; i++) out[i] = (char)toupper((unsigned char)nm[i]);
     out[i] = '\0';
@@ -117,10 +125,11 @@ static int decode_track(int gen, int pos, double seek,
     }
     if (avcodec_open2(cc, codec, NULL) < 0) goto end;
 
-    /* Native USB sample rate & SoC oversampling / Native DSD / DoP planning */
+    /* Native sample rate & SoC oversampling / Native DSD / DoP planning (USB DAC + Built-in exclusive direct) */
     OsPlan plan;
     device_plan_audio(cc->sample_rate, &local_cfg, &plan);
-    int need_rate_switch = local_cfg.use_usb &&
+    int is_direct_route = (local_cfg.out_route != ENGINE_ROUTE_DMIX || local_cfg.use_usb);
+    int need_rate_switch = is_direct_route &&
                            (local_cfg.native_rate || local_cfg.oversample_out_mode != OS_OUT_OFF || cur_native_dsd_fmt != 0u) &&
                            (plan.target_rate != cur_rate || plan.native_dsd_fmt != cur_native_dsd_fmt);
     int need_dop_drain = (plan.is_dop != prev_is_dop) || (plan.is_native_dsd != prev_is_native_dsd);
@@ -242,7 +251,9 @@ static int decode_track(int gen, int pos, double seek,
     mk.src_rate = cc->sample_rate;
     mk.src_ch = cc->ch_layout.nb_channels;
     mk.src_bits = cc->bits_per_raw_sample;
-    if (mk.src_bits <= 0 && codec && !strncmp(codec->name, "pcm_", 4)) {
+    if (mk.src_bits <= 0 && codec && !strncmp(codec->name, "dsd_", 4)) {
+        mk.src_bits = 1;
+    } else if (mk.src_bits <= 0 && codec && !strncmp(codec->name, "pcm_", 4)) {
         mk.src_bits = av_get_bits_per_sample(cc->codec_id);
     }
     int is_lossless_int = (cc->sample_fmt == AV_SAMPLE_FMT_S16 ||
@@ -264,8 +275,12 @@ static int decode_track(int gen, int pos, double seek,
                        cc->ch_layout.nb_channels != 2 || eff_bits > cur_hw_bits) ? 1 : 0;
 
     int64_t br = fc->bit_rate > 0 ? fc->bit_rate : cc->bit_rate;
+    if (br <= 0 && fc->pb && dur > 0.1) {
+        int64_t fsz = avio_size(fc->pb);
+        if (fsz > 0) br = (int64_t)((double)fsz * 8.0 / dur);
+    }
     mk.src_kbps = (br > 0) ? (int)(br / 1000) : 0;
-    format_codec_name(codec, mk.src_codec);
+    format_codec_name(codec, fc, mk.src_codec);
     dsp_parse_replaygain_tags(fc, fc->streams[si], &mk.rg_track_gain, &mk.rg_album_gain);
 
     /* For DSD (Native or DoP), apply ReplayGain in float BEFORE SDM (never alter packed DSD bits!) */

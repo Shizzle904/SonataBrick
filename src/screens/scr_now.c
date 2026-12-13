@@ -88,6 +88,24 @@ static void fmt_rate_khz(int hz, char *out, size_t n) {
     else snprintf(out, n, "%.1f kHz", (double)hz / 1000.0);
 }
 
+/* Flow-wrapping pill helper: wraps cleanly onto the next row instead of truncating with "..." */
+static void flow_draw_pill(int *px, int *py, int x_start, int x_max, int y_limit,
+                           int pill_h, int gap_x, int gap_y,
+                           const char *txt, SDL_Color fg,
+                           int bg_r, int bg_g, int bg_b, int bg_a,
+                           int bd_r, int bd_g, int bd_b, int bd_a) {
+    if (!txt || !txt[0]) return;
+    int need = chain_width(F_S, txt) + S(20);
+    if (*px > x_start && *px + need > x_max) {
+        *px = x_start;
+        *py += pill_h + gap_y;
+    }
+    if (*py + pill_h > y_limit) return;
+    int pw = draw_pill_badge(*px, *py, x_max - *px, txt, fg,
+                             bg_r, bg_g, bg_b, bg_a, bd_r, bd_g, bd_b, bd_a);
+    if (pw > 0) *px += pw + gap_x;
+}
+
 static void draw_now_lyrics(int x, int y, int w, int h) {
     fill_round(x - S(12), y - S(8), w + S(24), h + S(16), S(14), 10, 12, 18, 165);
     if (g_lrc.count <= 0) {
@@ -335,85 +353,181 @@ void draw_now(void) {
         }
         if (alb_line[0]) draw_text(F_S, alb_line, tx, ty + S(12) + h + S(52), tw, 0, DIM);
 
-        /* V2: Real translucent rounded capsule for audio chain + compact side-by-side status pills */
+        /* Dynamic multi-row audio chain pills + expandable playing-file details card + status pills */
         EngineAudioInfo ainfo;
         engine_get_audio_info(&ainfo);
-        int pill_y = ty + S(12) + h + S(90);
-        int pill_h = (fonts[F_S] ? TTF_FontHeight(fonts[F_S]) : S(24)) + S(8);
+        UsbLinkState ust;
+        usbaudio_link_get_state(&ust);
+
+        int fh_s = fonts[F_S] ? TTF_FontHeight(fonts[F_S]) : S(24);
+        int pill_h = fh_s + S(8);
         if (pill_h < S(28)) pill_h = S(28);
+        int pill_y = ty + S(12) + h + S(86);
+        int y_lim = by - S(16);
+        int pmax = tx + tw;
+        int gap_x = S(8), gap_y = S(8);
+
+        /* Row Group 1: Output Chain (Device + Format/Rate + Oversampling/Direct — auto-wraps cleanly) */
         if (ainfo.playing_valid) {
-            char sr_s[24], badge[128];
+            int px = tx;
+            char sr_s[24], fmt_pill[64], os_pill[64];
             fmt_rate_khz(ainfo.sample_rate, sr_s, sizeof(sr_s));
-            if (ainfo.using_usb) {
+            fmt_pill[0] = '\0';
+            os_pill[0] = '\0';
+
+            if (ainfo.out_route == ENGINE_ROUTE_USB) {
+                char dev_pill[40];
+                snprintf(dev_pill, sizeof(dev_pill), "%s", ainfo.direct_hw ? "USB DAC hw" : "USB DAC");
                 if (ainfo.os_is_native_dsd) {
-                    char cb[48];
-                    os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
-                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 Native %s \xC2\xB7 %s", cb, sr_s);
-                    draw_pill_badge(tx, pill_y, tw, badge, (SDL_Color){ 205, 165, 255, 255 },
-                                    34, 22, 58, 220, 180, 130, 255, 225);
-                } else if (ainfo.os_is_dop) {
-                    char cb[48];
-                    os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
-                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 DoP %s \xC2\xB7 %s", cb, sr_s);
-                    draw_pill_badge(tx, pill_y, tw, badge, (SDL_Color){ 115, 195, 255, 255 },
-                                    16, 36, 58, 215, 100, 175, 255, 220);
-                } else if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
+                    const OsOutMeta *om = os_out_meta(ainfo.os_out_mode);
                     const OsFilterMeta *fm = os_filter_meta(ainfo.os_filter);
-                    const char *bd_s = (ainfo.hw_bit_depth == 32 ? "32-bit" : (ainfo.hw_bit_depth == 24 ? "24-bit" : "16-bit"));
-                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 %s%s \xC2\xB7 %s (%dx %s)",
-                             bd_s, ainfo.direct_hw ? " hw" : "", sr_s, ainfo.os_factor, fm->short_badge);
-                    draw_pill_badge(tx, pill_y, tw, badge, ACCENT,
-                                    14, 42, 40, 210, ACCENT.r, ACCENT.g, ACCENT.b, 210);
+                    snprintf(fmt_pill, sizeof(fmt_pill), "Native %s \xC2\xB7 %s", om->short_badge, sr_s);
+                    if (ainfo.os_filter != OS_FLT_DSD_DIRECT && fm->short_badge[0]) {
+                        snprintf(os_pill, sizeof(os_pill), "%s %s", TR("滤波", "Flt"), fm->short_badge);
+                    }
+                    SDL_Color fg = { 205, 165, 255, 255 };
+                    flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, dev_pill, fg, 34, 22, 58, 220, 180, 130, 255, 225);
+                    flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, fmt_pill, fg, 34, 22, 58, 215, 180, 130, 255, 200);
+                    if (os_pill[0]) flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, os_pill, fg, 30, 20, 50, 200, 160, 120, 235, 180);
+                } else if (ainfo.os_is_dop) {
+                    const OsOutMeta *om = os_out_meta(ainfo.os_out_mode);
+                    const OsFilterMeta *fm = os_filter_meta(ainfo.os_filter);
+                    snprintf(fmt_pill, sizeof(fmt_pill), "DoP %s \xC2\xB7 %s", om->short_badge, sr_s);
+                    if (ainfo.os_filter != OS_FLT_DSD_DIRECT && fm->short_badge[0]) {
+                        snprintf(os_pill, sizeof(os_pill), "%s %s", TR("滤波", "Flt"), fm->short_badge);
+                    }
+                    SDL_Color fg = { 115, 195, 255, 255 };
+                    flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, dev_pill, fg, 16, 36, 58, 215, 100, 175, 255, 220);
+                    flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, fmt_pill, fg, 16, 36, 58, 210, 100, 175, 255, 195);
+                    if (os_pill[0]) flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, os_pill, fg, 16, 32, 52, 195, 95, 165, 235, 175);
                 } else {
                     const char *bd_s = ainfo.is_float ? "32-bit Float"
                                      : (ainfo.hw_bit_depth == 32 ? "32-bit"
                                      : (ainfo.hw_bit_depth == 24 ? "24-bit" : "16-bit"));
-                    snprintf(badge, sizeof(badge), "USB DAC \xC2\xB7 %s%s \xC2\xB7 %s",
-                             bd_s, ainfo.direct_hw ? " hw" : "", sr_s);
-                    draw_pill_badge(tx, pill_y, tw, badge, ACCENT,
-                                    14, 42, 40, 210, ACCENT.r, ACCENT.g, ACCENT.b, 210);
+                    snprintf(fmt_pill, sizeof(fmt_pill), "%s \xC2\xB7 %s", bd_s, sr_s);
+                    if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
+                        const OsFilterMeta *fm = os_filter_meta(ainfo.os_filter);
+                        snprintf(os_pill, sizeof(os_pill), "%dx %s", ainfo.os_factor, fm->short_badge);
+                    } else {
+                        snprintf(os_pill, sizeof(os_pill), "%s", TR("1x 原生直通", "1x Bit-Exact"));
+                    }
+                    flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, dev_pill, ACCENT, 14, 42, 40, 215, ACCENT.r, ACCENT.g, ACCENT.b, 215);
+                    flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, fmt_pill, ACCENT, 14, 42, 40, 205, ACCENT.r, ACCENT.g, ACCENT.b, 190);
+                    flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, os_pill, ACCENT, 12, 34, 34, 195, ACCENT.r, ACCENT.g, ACCENT.b, 165);
                 }
+            } else if (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT) {
+                const char *bi_lbl = ust.hp_plugged ? TR("内置 3.5mm 直通", "3.5mm Direct") : TR("内置扬声器直通", "Speaker Direct");
+                const char *bd_s = (ainfo.hw_bit_depth == 24 ? "24-bit" : "16-bit");
+                snprintf(fmt_pill, sizeof(fmt_pill), "%s \xC2\xB7 %s", bd_s, sr_s);
+                if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
+                    const OsFilterMeta *fm = os_filter_meta(ainfo.os_filter);
+                    int cross_44_48 = (ainfo.src_sample_rate > 0 && (ainfo.src_sample_rate % 44100) == 0 && (ainfo.sample_rate % 48000) == 0);
+                    if (cross_44_48) {
+                        snprintf(os_pill, sizeof(os_pill), "48k\xC3\x97%d %s", ainfo.os_factor, fm->short_badge);
+                    } else {
+                        snprintf(os_pill, sizeof(os_pill), "%dx %s", ainfo.os_factor, fm->short_badge);
+                    }
+                } else {
+                    snprintf(os_pill, sizeof(os_pill), "%s", TR("1x 原生直通", "1x Bit-Exact"));
+                }
+                SDL_Color fg = { 115, 205, 255, 255 };
+                flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, bi_lbl, fg, 18, 36, 56, 215, 95, 175, 245, 215);
+                flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, fmt_pill, fg, 18, 36, 56, 205, 95, 175, 245, 190);
+                flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, os_pill, fg, 16, 30, 48, 195, 85, 155, 225, 165);
             } else {
-                const char *cd = ainfo.src_codec[0] ? ainfo.src_codec : "PCM";
-                if (ainfo.src_bit_depth > 0) snprintf(badge, sizeof(badge), "%s %d-bit \xC2\xB7 %s", cd, ainfo.src_bit_depth, sr_s);
-                else snprintf(badge, sizeof(badge), "%s \xC2\xB7 %s", cd, sr_s);
-                draw_pill_badge(tx, pill_y, tw, badge, GRAY,
-                                26, 30, 42, 200, 125, 135, 155, 165);
+                const char *mix_lbl = TR("系统混音", "System Mix");
+                snprintf(fmt_pill, sizeof(fmt_pill), "16-bit \xC2\xB7 %s", sr_s);
+                flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, mix_lbl, GRAY, 26, 30, 42, 205, 125, 135, 155, 175);
+                flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, fmt_pill, GRAY, 26, 30, 42, 195, 115, 125, 145, 155);
             }
             pill_y += pill_h + S(10);
+
+            /* Row Group 2: Playing File Details Card (Codec, Bit Depth, Sample Rate, Bitrate, Channels)
+             * Dynamically expands to 2 lines when content exceeds width so nothing is ever cut off. */
+            if (pill_y + pill_h <= y_lim) {
+                char src_sr[24] = "", src_ch[24] = "";
+                if (ainfo.src_sample_rate > 0) fmt_rate_khz(ainfo.src_sample_rate, src_sr, sizeof(src_sr));
+                if (ainfo.src_channels == 1) snprintf(src_ch, sizeof(src_ch), "%s", TR("单声道", "Mono"));
+                else if (ainfo.src_channels == 2) snprintf(src_ch, sizeof(src_ch), "2ch");
+                else if (ainfo.src_channels > 2) snprintf(src_ch, sizeof(src_ch), "%dch", ainfo.src_channels);
+
+                const char *cd = ainfo.src_codec[0] ? ainfo.src_codec : "AUDIO";
+                char part_a[96] = "", part_b[96] = "", full_line[180] = "";
+                if (ainfo.src_bit_depth > 0 && src_sr[0]) {
+                    snprintf(part_a, sizeof(part_a), "%s \xC2\xB7 %d-bit \xC2\xB7 %s", cd, ainfo.src_bit_depth, src_sr);
+                } else if (src_sr[0]) {
+                    snprintf(part_a, sizeof(part_a), "%s \xC2\xB7 %s", cd, src_sr);
+                } else if (ainfo.src_bit_depth > 0) {
+                    snprintf(part_a, sizeof(part_a), "%s \xC2\xB7 %d-bit", cd, ainfo.src_bit_depth);
+                } else {
+                    snprintf(part_a, sizeof(part_a), "%s", cd);
+                }
+
+                if (ainfo.src_bitrate_kbps > 0 && src_ch[0]) {
+                    snprintf(part_b, sizeof(part_b), "%d kbps \xC2\xB7 %s", ainfo.src_bitrate_kbps, src_ch);
+                } else if (ainfo.src_bitrate_kbps > 0) {
+                    snprintf(part_b, sizeof(part_b), "%d kbps", ainfo.src_bitrate_kbps);
+                } else if (src_ch[0]) {
+                    snprintf(part_b, sizeof(part_b), "%s", src_ch);
+                }
+
+                if (part_b[0]) snprintf(full_line, sizeof(full_line), "%s \xC2\xB7 %s", part_a, part_b);
+                else snprintf(full_line, sizeof(full_line), "%s", part_a);
+
+                int pad_x = S(12), pad_y = S(6);
+                int full_w = chain_width(F_S, full_line) + pad_x * 2;
+                if (full_w <= tw) {
+                    int box_w = full_w;
+                    fill_round(tx, pill_y, box_w, pill_h, S(10), 22, 26, 36, 195);
+                    draw_round_outline(tx, pill_y, box_w, pill_h, S(10), 1, 115, 128, 152, 145);
+                    draw_text_vcenter(F_S, full_line, tx + pad_x, pill_y, pill_h, box_w - pad_x * 2, 0, (SDL_Color){ 210, 218, 232, 255 });
+                    pill_y += pill_h + S(10);
+                } else if (part_b[0] && pill_y + fh_s * 2 + pad_y * 2 + S(4) <= y_lim) {
+                    int w1 = chain_width(F_S, part_a) + pad_x * 2;
+                    int w2 = chain_width(F_S, part_b) + pad_x * 2;
+                    int box_w = w1 > w2 ? w1 : w2;
+                    if (box_w > tw) box_w = tw;
+                    int box_h = fh_s * 2 + pad_y * 2 + S(4);
+                    fill_round(tx, pill_y, box_w, box_h, S(10), 22, 26, 36, 195);
+                    draw_round_outline(tx, pill_y, box_w, box_h, S(10), 1, 115, 128, 152, 145);
+                    draw_text(F_S, part_a, tx + pad_x, pill_y + pad_y, box_w - pad_x * 2, 0, (SDL_Color){ 215, 222, 236, 255 });
+                    draw_text(F_S, part_b, tx + pad_x, pill_y + pad_y + fh_s + S(4), box_w - pad_x * 2, 0, GRAY);
+                    pill_y += box_h + S(10);
+                } else {
+                    int box_w = full_w > tw ? tw : full_w;
+                    fill_round(tx, pill_y, box_w, pill_h, S(10), 22, 26, 36, 195);
+                    draw_round_outline(tx, pill_y, box_w, pill_h, S(10), 1, 115, 128, 152, 145);
+                    draw_text_vcenter(F_S, full_line, tx + pad_x, pill_y, pill_h, box_w - pad_x * 2, 0, (SDL_Color){ 210, 218, 232, 255 });
+                    pill_y += pill_h + S(10);
+                }
+            }
         }
 
-        /* Compact secondary status pills (source codec/bit-depth, EQ, ReplayGain, Sleep timer, Lyrics hint) */
-        int px = tx, pmax = tx + tw, gap = S(8);
-        if (ainfo.playing_valid && ainfo.using_usb && ainfo.src_codec[0]) {
-            char sb[40];
-            if (ainfo.src_bit_depth > 0) snprintf(sb, sizeof(sb), "%s %d-bit", ainfo.src_codec, ainfo.src_bit_depth);
-            else if (ainfo.src_bitrate_kbps > 0) snprintf(sb, sizeof(sb), "%s %dk", ainfo.src_codec, ainfo.src_bitrate_kbps);
-            else snprintf(sb, sizeof(sb), "%s", ainfo.src_codec);
-            int pw = draw_pill_badge(px, pill_y, pmax - px, sb, GRAY, 26, 30, 42, 195, 115, 125, 145, 150);
-            if (pw > 0) px += pw + gap;
-        }
+        /* Row Group 3: Secondary Feature Pills (Active EQ + Preset, ReplayGain, Sleep timer, Lyrics hint) */
+        int px = tx;
         {
-            UsbLinkState ust;
-            usbaudio_link_get_state(&ust);
-            int usb_eq_on = (ainfo.using_usb && ust.daemon_alive && ust.eq_enabled);
+            int usb_eq_on = (ainfo.out_route == ENGINE_ROUTE_USB && ust.daemon_alive && ust.eq_enabled);
+            int bi_eq_on  = (ainfo.out_route != ENGINE_ROUTE_USB && ust.daemon_alive && ust.builtin_eq_enabled);
             int loc_eq_on = (engine_has_active_eq() && !engine_get_eq_bypass());
-            if (usb_eq_on || loc_eq_on) {
-                const char *eq_lbl = usb_eq_on ? "USB EQ" : "EQ";
-                int need = chain_width(F_S, eq_lbl) + S(20);
-                if (px > tx && px + need > pmax) { px = tx; pill_y += pill_h + S(8); }
-                int pw = draw_pill_badge(px, pill_y, pmax - px, eq_lbl,
-                                         (SDL_Color){ 120, 205, 255, 255 }, 20, 38, 60, 205, 100, 175, 255, 190);
-                if (pw > 0) px += pw + gap;
+            if (usb_eq_on || bi_eq_on || loc_eq_on) {
+                char eq_lbl[72];
+                if (usb_eq_on) {
+                    if (ust.active_preset_name[0]) snprintf(eq_lbl, sizeof(eq_lbl), "USB EQ \xC2\xB7 %s", ust.active_preset_name);
+                    else snprintf(eq_lbl, sizeof(eq_lbl), "USB EQ");
+                } else if (bi_eq_on) {
+                    if (ust.builtin_active_preset_name[0]) snprintf(eq_lbl, sizeof(eq_lbl), "%s \xC2\xB7 %s", TR("内置 EQ", "Built-in EQ"), ust.builtin_active_preset_name);
+                    else snprintf(eq_lbl, sizeof(eq_lbl), "%s", TR("内置 EQ", "Built-in EQ"));
+                } else {
+                    snprintf(eq_lbl, sizeof(eq_lbl), "%s", TR("播放器 EQ", "Player EQ"));
+                }
+                flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, eq_lbl,
+                               (SDL_Color){ 120, 205, 255, 255 }, 20, 38, 60, 205, 100, 175, 255, 190);
             }
         }
         if (engine_get_replaygain_mode() != RG_OFF) {
             const char *rg_lbl = engine_get_replaygain_mode() == RG_ALBUM ? "RG Album" : "RG Track";
-            int need = chain_width(F_S, rg_lbl) + S(20);
-            if (px > tx && px + need > pmax) { px = tx; pill_y += pill_h + S(8); }
-            int pw = draw_pill_badge(px, pill_y, pmax - px, rg_lbl,
-                                     (SDL_Color){ 210, 180, 255, 255 }, 38, 28, 58, 200, 170, 130, 235, 180);
-            if (pw > 0) px += pw + gap;
+            flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, rg_lbl,
+                           (SDL_Color){ 210, 180, 255, 255 }, 38, 28, 58, 200, 170, 130, 235, 180);
         }
         {
             char sbadge[64];
@@ -421,23 +535,22 @@ void draw_now(void) {
             if (sbadge[0]) {
                 char zlbl[80];
                 snprintf(zlbl, sizeof(zlbl), "zzZ %s", sbadge);
-                int need = chain_width(F_S, zlbl) + S(20);
-                if (px > tx && px + need > pmax) { px = tx; pill_y += pill_h + S(8); }
-                int pw = draw_pill_badge(px, pill_y, pmax - px, zlbl,
-                                         (SDL_Color){ 135, 195, 255, 255 }, 20, 34, 58, 210, 100, 175, 255, 200);
-                if (pw > 0) px += pw + gap;
+                flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, zlbl,
+                               (SDL_Color){ 135, 195, 255, 255 }, 20, 34, 58, 210, 100, 175, 255, 200);
             }
         }
         if (g_lrc.count > 0 && ctrl_a > 12) {
             const char *ll = TR("\xE2\x86\x91 歌词", "Up Lyrics");
             int need = chain_width(F_S, ll) + S(20);
-            if (px > tx && px + need > pmax) { px = tx; pill_y += pill_h + S(8); }
-            int lw = need > (pmax - px) ? (pmax - px) : need;
-            if (lw > S(24)) {
-                int rad = pill_h / 2;
-                fill_round(px, pill_y, lw, pill_h, rad, 16, 40, 38, 195 * ctrl_a / 255);
-                draw_round_outline(px, pill_y, lw, pill_h, rad, 1, ACCENT.r, ACCENT.g, ACCENT.b, 175 * ctrl_a / 255);
-                draw_text_vcenter_a(F_S, ll, px + lw / 2, pill_y, pill_h, lw - S(14), 1, ACCENT, ctrl_a);
+            if (px > tx && px + need > pmax) { px = tx; pill_y += pill_h + gap_y; }
+            if (pill_y + pill_h <= y_lim) {
+                int lw = need > (pmax - px) ? (pmax - px) : need;
+                if (lw > S(24)) {
+                    int rad = pill_h / 2;
+                    fill_round(px, pill_y, lw, pill_h, rad, 16, 40, 38, 195 * ctrl_a / 255);
+                    draw_round_outline(px, pill_y, lw, pill_h, rad, 1, ACCENT.r, ACCENT.g, ACCENT.b, 175 * ctrl_a / 255);
+                    draw_text_vcenter_a(F_S, ll, px + lw / 2, pill_y, pill_h, lw - S(14), 1, ACCENT, ctrl_a);
+                }
             }
         }
     }

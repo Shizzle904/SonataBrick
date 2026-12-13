@@ -21,15 +21,23 @@ typedef struct {
     double elapsed, dur;
 } Snap;
 
+typedef enum {
+    ENGINE_ROUTE_DMIX = 0,
+    ENGINE_ROUTE_BUILTIN_DIRECT = 1,
+    ENGINE_ROUTE_USB = 2
+} EngineAudioRoute;
+
 typedef struct {
+    EngineAudioRoute out_route;
     int          use_usb;
+    int          allow_dsd;
     int          card_index;
     int          hi_res_32bit;
     int          native_rate;
     int          sw_vol_fallback;
     int          supported_rates[ENGINE_MAX_USB_RATES];
     int          num_supported_rates;
-    unsigned int dac_fmt_mask; /* ENGINE_DAC_FMT_* probed from /proc/asound/cardN/stream0 */
+    unsigned int dac_fmt_mask; /* ENGINE_DAC_FMT_* probed from stream0 or built-in codec */
     int          max_native_dsd_osr; /* 0 = none, 64 / 128 / 256 */
     OsOutMode    oversample_out_mode;
     OsFilter     oversample_filter;
@@ -39,6 +47,7 @@ typedef struct {
 } EngineAudioConfig;
 
 typedef struct {
+    EngineAudioRoute out_route;
     int    using_usb;
     int    card_index;
     int    sample_rate;

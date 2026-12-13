@@ -8,7 +8,7 @@
   专为 <strong>TrimUI Brick (<code>TG3040</code> / Allwinner A133P / Stock OS)</strong> 深度定制的原生 <strong>C99/C++14 + SDL2 + FFmpeg</strong> 高解析本地音乐播放器（基于 <a href="https://github.com/Ponjen/Vibe-A-Vibecoded-Music-Player-for-the-TrimUI-Brick">Vibe</a> 独立演进的 Hard Fork 衍生版）
 </p>
 
-> **🎧 强烈推荐搭配：[UsbAudioBrick](https://github.com/Shizzle904/UsbAudioBrick)（`v1.2.0+` Type-C USB DAC 高解析直通联动）**
+> **🎧 推荐/最低版本依赖：[UsbAudioBrick >= v2.0.0](https://github.com/Shizzle904/UsbAudioBrick)（内置声卡 24-bit 无损直通 + Type-C USB DAC 独立 EQ 深度联动）**
 >
 > `SonataBrick` 内置与 `UsbAudioBrick` 的**零强耦合深度联动引擎**：自动检测安装状态与应用内一键拉起后台服务；支持 `hw:N,0` 直接独占 `S32_LE`（最高 `384 kHz`）与 **Native DSD64 / DSD128 / DSD256 (`11.29 MHz`)** 直驱；支持热插拔无缝切换、拔出自动暂停防社死、USB DAC 线控 HID 按键（`1x` 暂停 / `2x` 下一曲 / `3x` 上一曲）及暗夜模式自动切 EQ。
 
@@ -116,7 +116,7 @@
 
 ## 📦 TrimUI Brick (Stock OS) 安装指南
 
-1. **下载与安装**：下载 Release 压缩包 `SonataBrick_v1.2.0.zip`，解压得到 `SonataBrick` 文件夹，完整复制到 TF 卡的 `/mnt/SDCARD/Apps/SonataBrick/`。
+1. **下载与安装**：下载 Release 压缩包 `SonataBrick_v1.3.0.zip`，解压得到 `SonataBrick` 文件夹，完整复制到 TF 卡的 `/mnt/SDCARD/Apps/SonataBrick/`（使用内置声卡 24-bit 独占直通与独立 EQ 需安装 **`UsbAudioBrick >= v2.0.0`**）。
 2. **放入音乐**：将音乐文件放入 `/mnt/SDCARD/Music/`，或直接在应用内开启 `MENU → 硬件与超采样 → USB 传歌模式 (MTP)` 连电脑直传。
 3. **字库回退**：自动按 `./fonts/font.otf` → `/mnt/SDCARD/Apps/SonataBrick/fonts/font.otf` → `/mnt/SDCARD/Apps/FileManager/res/DroidSansFallback.ttf` 顺序加载中文字库。
 

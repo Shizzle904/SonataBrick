@@ -15,8 +15,9 @@
 #define USBLINK_CUSTOM_N      4
 #define USBLINK_MAX_PRESETS   (USBLINK_BUILTIN_N + USBLINK_CUSTOM_N)
 
-#define USBEQ_SHM_PATH        "/tmp/usbeq_params.bin"
-#define USBEQ_STATE_PATH      "/tmp/usbaudio_state.json"
+#define USBEQ_SHM_PATH         "/tmp/usbeq_params.bin"
+#define USBEQ_BUILTIN_SHM_PATH "/tmp/usbeq_builtin_params.bin"
+#define USBEQ_STATE_PATH       "/tmp/usbaudio_state.json"
 #define USBEQ_DAEMON_PID      "/tmp/usbaudio_daemon.pid"
 #define USBEQ_RELOAD_FLAG     "/tmp/usbaudio_reload"
 
@@ -65,6 +66,15 @@ typedef struct {
 } LinkPreset;
 
 typedef struct {
+    int       eq_enabled;
+    char      active_preset_id[32];
+    int       eq_mode;
+    int       auto_preamp;
+    float     preamp_db;
+    UsbEqBand bands[USBLINK_MAX_BANDS];
+} LinkEqProfile;
+
+typedef struct {
     int       vol_curve;
     int       eq_enabled;
     int       eq_install_on_boot;
@@ -73,6 +83,7 @@ typedef struct {
     int       auto_preamp;
     float     preamp_db;
     UsbEqBand bands[USBLINK_MAX_BANDS];
+    LinkEqProfile builtin_eq;
 } LinkSettings;
 
 typedef struct {

@@ -45,7 +45,8 @@ static int probe_procfs_hw_bits(int card_index, char *fmt_out, size_t fmt_sz) {
 void device_plan_audio(int src_rate, const EngineAudioConfig *cfg, OsPlan *out_plan) {
     if (!out_plan) return;
     memset(out_plan, 0, sizeof(*out_plan));
-    if (!cfg || !cfg->use_usb || cfg->num_supported_rates <= 0) {
+    int is_direct = (cfg && (cfg->out_route != ENGINE_ROUTE_DMIX || cfg->use_usb));
+    if (!is_direct || cfg->num_supported_rates <= 0) {
         out_plan->target_rate = DEFAULT_OUT_RATE;
         out_plan->swr_rate = DEFAULT_OUT_RATE;
         out_plan->factor = 1;
@@ -53,13 +54,25 @@ void device_plan_audio(int src_rate, const EngineAudioConfig *cfg, OsPlan *out_p
         out_plan->eff_filter = OS_FLT_SOXR_LIN;
         return;
     }
+    int allow_dsd = (cfg->out_route == ENGINE_ROUTE_USB && cfg->allow_dsd);
+    OsOutMode req_out = cfg->oversample_out_mode;
+    if (!allow_dsd && os_out_meta(req_out)->is_dsd) {
+        /* Built-in audiocodec has no DSD/DoP path: safely fall back to PCM oversampling */
+        req_out = OS_OUT_PCM;
+    }
     unsigned int eff_mask = cfg->hi_res_32bit ? cfg->dac_fmt_mask : ENGINE_DAC_FMT_S16;
-    int eff_dsd_osr = cfg->hi_res_32bit ? cfg->max_native_dsd_osr : 0;
-    os_plan_target_v2(src_rate, cfg->oversample_out_mode, cfg->oversample_filter,
+    if (!allow_dsd) eff_mask &= (ENGINE_DAC_FMT_S16 | ENGINE_DAC_FMT_S24 | ENGINE_DAC_FMT_S32);
+    int eff_dsd_osr = (allow_dsd && cfg->hi_res_32bit) ? cfg->max_native_dsd_osr : 0;
+    os_plan_target_v2(src_rate, req_out, cfg->oversample_filter,
                       cfg->oversample_mult, cfg->oversample_dsd_mode,
                       cfg->supported_rates, cfg->num_supported_rates,
                       eff_mask, eff_dsd_osr, cfg->sw_vol_fallback,
                       cfg->native_rate, DEFAULT_OUT_RATE, out_plan);
+    if (!allow_dsd) {
+        out_plan->is_dop = 0;
+        out_plan->is_native_dsd = 0;
+        out_plan->native_dsd_fmt = 0u;
+    }
 }
 
 int device_select_target_rate(int src_rate, const EngineAudioConfig *cfg) {
@@ -122,16 +135,20 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
         g_eng.dev = 0;
     }
 
-    int use_usb = (cfg && cfg->use_usb && cfg->card_index >= 0);
+    int use_usb = (cfg && (cfg->out_route == ENGINE_ROUTE_USB || cfg->use_usb) && cfg->card_index >= 0);
+    int use_builtin_direct = (!use_usb && cfg && cfg->out_route == ENGINE_ROUTE_BUILTIN_DIRECT && cfg->card_index >= 0);
+    int use_direct = (use_usb || use_builtin_direct);
     if (had_dev && use_usb) {
         /* Allow sunxi-ehci / snd-usb-audio URB teardown & UAC2 clock settle on rate/altset switch */
         usleep(35000);
+    } else if (had_dev && use_builtin_direct) {
+        usleep(12000);
     }
 
     int rate = (target_rate >= 8000 && target_rate <= 384000) ? target_rate : DEFAULT_OUT_RATE;
 
-    /* Priority 1: Direct ALSA Native DSD (hw:N,0 DSD_U32_BE/LE / DSD_U16_BE/LE) */
-    if (use_usb && native_dsd_fmt != 0u) {
+    /* Priority 1: Direct ALSA Native DSD (hw:N,0 DSD_U32_BE/LE / DSD_U16_BE/LE) — USB DAC only */
+    if (use_usb && cfg->allow_dsd && native_dsd_fmt != 0u) {
         OsAlsaDsdDev *dsd = NULL;
         for (int attempt = 0; attempt < 2 && !dsd; attempt++) {
             if (attempt > 0) usleep(60000);
@@ -229,6 +246,18 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
             cands[ncands++] = (OpenCand){ dev_hw, AUDIO_S16SYS, SDL_AUDIO_ALLOW_FORMAT_CHANGE, 16, 1 };
             cands[ncands++] = (OpenCand){ dev_plug, AUDIO_S16SYS, 0, 16, 0 };
         }
+    } else if (use_builtin_direct) {
+        /* Route A: Built-in audiocodec exclusive lossless path (S24_LE via plughw -> usbeq -> hw) */
+        snprintf(dev_hw, sizeof(dev_hw), "hw:%d,0", cfg->card_index);
+        snprintf(dev_plug, sizeof(dev_plug), "plughw:%d,0", cfg->card_index);
+        unsigned int mask = cfg->dac_fmt_mask;
+        if (mask == 0u) mask = ENGINE_DAC_FMT_S24 | ENGINE_DAC_FMT_S16;
+        if (cfg->hi_res_32bit && (mask & ENGINE_DAC_FMT_S24)) {
+            /* ALSA plug shifts S32_LE right by 8 bits into S24_LE with zero loss into usbeq -> hw */
+            cands[ncands++] = (OpenCand){ dev_plug, AUDIO_S32SYS, 0, 24, 0 };
+        }
+        cands[ncands++] = (OpenCand){ dev_hw, AUDIO_S16SYS, SDL_AUDIO_ALLOW_FORMAT_CHANGE, 16, 1 };
+        cands[ncands++] = (OpenCand){ dev_plug, AUDIO_S16SYS, 0, 16, 0 };
     } else {
         cands[ncands++] = (OpenCand){ NULL, AUDIO_S16SYS, 0, 16, 0 };
     }
@@ -239,12 +268,13 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
     const char *used_dev = "default";
     int hw_bits = 16;
     int direct_hw = 0;
-    int max_attempts = use_usb ? 2 : 1;
+    int max_attempts = use_direct ? 2 : 1;
 
     for (int attempt = 0; attempt < max_attempts && !opened; attempt++) {
         if (attempt > 0) {
-            fprintf(stderr, "[AUDIO] USB open retry #%d (rate=%d)\n", attempt, rate);
-            usleep(60000);
+            fprintf(stderr, "[AUDIO] Direct open retry #%d (card=%d rate=%d)\n",
+                    attempt, cfg ? cfg->card_index : -1, rate);
+            usleep(use_usb ? 60000 : 25000);
         }
         for (int ci = 0; ci < ncands && !opened; ci++) {
             SDL_AudioSpec want;
@@ -268,9 +298,9 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
         }
     }
 
-    if (!opened && use_usb) {
-        fprintf(stderr, "[AUDIO] WARN: USB card %d open failed at rate=%d, falling back to default\n",
-                cfg->card_index, rate);
+    if (!opened && use_direct) {
+        fprintf(stderr, "[AUDIO] WARN: %s card %d open failed at rate=%d, falling back to default (PlaybackDmix)\n",
+                use_usb ? "USB" : "Built-in", cfg->card_index, rate);
         used_dev = "default";
         hw_bits = 16;
         direct_hw = 0;
@@ -283,13 +313,15 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
         want.callback = engine_audio_cb;
         opened = open_sdl_with_audiodev(NULL, &want, &have, 0);
         use_usb = 0;
+        use_builtin_direct = 0;
+        use_direct = 0;
     }
 
     if (!opened) return -1;
 
-    /* Verify true kernel ALSA hw_params bit depth for USB DACs */
+    /* Verify true kernel ALSA hw_params bit depth for USB DACs & Built-in exclusive direct */
     char real_hw_fmt[32] = "";
-    if (use_usb) {
+    if (use_direct) {
         int real_bits = probe_procfs_hw_bits(cfg->card_index, real_hw_fmt, sizeof(real_hw_fmt));
         if (real_bits > 0) hw_bits = real_bits;
     }
@@ -333,6 +365,8 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
     g_eng.ring_wake_low = (new_rate >= 176400) ? (RING_CAP_FRAMES * 3 / 4) : (RING_CAP_FRAMES / 2);
     if (have.samples > 0) g_eng.period_frames = have.samples;
     if (!use_usb) g_eng.audio_cfg.use_usb = 0;
+    if (!use_direct) g_eng.audio_cfg.out_route = ENGINE_ROUTE_DMIX;
+    else g_eng.audio_cfg.out_route = use_usb ? ENGINE_ROUTE_USB : ENGINE_ROUTE_BUILTIN_DIRECT;
     g_eng.rd_pos = g_eng.wr_pos = 0;
     g_eng.nmarks = 0;
     g_eng.cb_time_us = 0;
@@ -346,9 +380,10 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
     g_eng.dev = opened;
     SDL_PauseAudioDevice(g_eng.dev, start_paused ? 1 : 0);
     snprintf(g_eng.audio_info, sizeof(g_eng.audio_info),
-             "SDL driver=%s dev=%s direct=%d usb=%d freq=%d samples=%d ch=%d fmt=0x%x hw_bits=%d(%s)",
+             "SDL driver=%s dev=%s route=%d direct=%d usb=%d freq=%d samples=%d ch=%d fmt=0x%x hw_bits=%d(%s)",
              SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
-             used_dev, direct_hw, use_usb, have.freq, have.samples, have.channels,
+             used_dev, (int)(use_usb ? ENGINE_ROUTE_USB : (use_builtin_direct ? ENGINE_ROUTE_BUILTIN_DIRECT : ENGINE_ROUTE_DMIX)),
+             direct_hw, use_usb, have.freq, have.samples, have.channels,
              (unsigned)have.format, hw_bits, real_hw_fmt[0] ? real_hw_fmt : "?");
     fprintf(stderr, "[AUDIO] %s (paused=%d)\n", g_eng.audio_info, start_paused ? 1 : 0);
     return 0;
@@ -413,8 +448,10 @@ void engine_get_audio_info(EngineAudioInfo *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     pthread_mutex_lock(&g_eng.mu);
-    out->using_usb = (g_eng.audio_cfg.use_usb && g_eng.audio_cfg.card_index >= 0) ? 1 : 0;
-    out->card_index = out->using_usb ? g_eng.audio_cfg.card_index : 0;
+    out->out_route = g_eng.audio_cfg.out_route;
+    out->using_usb = (g_eng.audio_cfg.out_route == ENGINE_ROUTE_USB && g_eng.audio_cfg.card_index >= 0) ? 1 : 0;
+    out->card_index = (g_eng.audio_cfg.out_route != ENGINE_ROUTE_DMIX && g_eng.audio_cfg.card_index >= 0)
+                      ? g_eng.audio_cfg.card_index : 0;
     out->sample_rate = g_eng.out_rate;
     out->bit_depth = (g_eng.out_format == AUDIO_F32SYS || g_eng.out_format == AUDIO_S32SYS) ? 32 : 16;
     out->hw_bit_depth = g_eng.out_hw_bits > 0 ? g_eng.out_hw_bits : out->bit_depth;

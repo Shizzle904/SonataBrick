@@ -266,6 +266,17 @@ int main(int argc, char **argv) {
                     apply_usb_audio_route(1);
                     ui_toast(TR("USB DAC 已拔出，已暂停播放", "USB DAC unplugged (Paused)"));
                     dirty = 1;
+                } else if (uev == USB_HOTPLUG_DISCONNECTED && g_usb_cfg.hotplug_mode >= USB_HOTPLUG_MODE_CONNECT_ONLY) {
+                    apply_usb_audio_route(0);
+                    ui_toast(TR("USB DAC 已拔出，切回内置直通", "USB DAC unplugged (Built-in Direct)"));
+                    dirty = 1;
+                } else if (uev == USB_HOTPLUG_HP_UNPLUGGED && g_usb_cfg.hotplug_mode >= USB_HOTPLUG_MODE_FULL) {
+                    engine_set_pause(1);
+                    ui_toast(TR("3.5mm 耳机已拔出，已暂停播放", "3.5mm unplugged (Paused)"));
+                    dirty = 1;
+                } else if (uev == USB_HOTPLUG_HP_PLUGGED) {
+                    ui_toast(TR("已接入 3.5mm 耳机 (24-bit 独占直通)", "3.5mm Headphone (24-bit Direct)"));
+                    dirty = 1;
                 } else if (uev == USB_HOTPLUG_DAEMON_LOST) {
                     apply_usb_audio_route(0);
                     ui_toast(TR("UsbAudio 服务已停止，切回内置音频", "UsbAudio stopped, back to Built-in"));

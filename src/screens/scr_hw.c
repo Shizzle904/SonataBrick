@@ -416,11 +416,12 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
                        deficit ? COL_WARN.b : (g_os_out_mode != OS_OUT_OFF ? ab : 110), 220);
 
     char l1[200], l2[200], l3[200];
-    if (ainfo.using_usb && ainfo.playing_valid) {
+    if (ainfo.out_route != ENGINE_ROUTE_DMIX && ainfo.playing_valid) {
         char sr_in[24], sr_out[24], cb_live[48];
         fmt_rate_khz(ainfo.src_sample_rate, sr_in, sizeof(sr_in));
         fmt_rate_khz(ainfo.sample_rate, sr_out, sizeof(sr_out));
         os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb_live, sizeof(cb_live));
+        const char *dev_tag = (ainfo.out_route == ENGINE_ROUTE_USB) ? "USB" : TR("内置", "Built-in");
         if (ainfo.os_is_native_dsd) {
             snprintf(l1, sizeof(l1), TR("实时链路: %s %s  \xE2\x86\x92  Native %s (%s hw 直驱)",
                                         "Live Chain: %s %s  \xE2\x86\x92  Native %s (%s hw)"),
@@ -431,20 +432,30 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
                      ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, cb_live, sr_out,
                      ainfo.hw_bit_depth, ainfo.direct_hw ? " hw" : "");
         } else if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
-            snprintf(l1, sizeof(l1), TR("实时链路: %s %s  \xE2\x86\x92  %s (%dx %s · %d-bit%s)",
-                                        "Live Chain: %s %s  \xE2\x86\x92  %s (%dx %s · %d-bit%s)"),
-                     ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, sr_out,
-                     ainfo.os_factor, cb_live, ainfo.hw_bit_depth,
-                     ainfo.direct_hw ? " hw" : "");
+            int cross_44_48 = (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT &&
+                               ainfo.src_sample_rate > 0 && (ainfo.src_sample_rate % 44100) == 0 &&
+                               (ainfo.sample_rate % 48000) == 0);
+            if (cross_44_48) {
+                snprintf(l1, sizeof(l1), TR("实时链路 (%s): %s %s \xE2\x86\x92 48k\xC3\x97%d \xE2\x86\x92 %s (%s · %d-bit)",
+                                            "Live (%s): %s %s \xE2\x86\x92 48k\xC3\x97%d \xE2\x86\x92 %s (%s · %d-bit)"),
+                         dev_tag, ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in,
+                         ainfo.os_factor, sr_out, cb_live, ainfo.hw_bit_depth);
+            } else {
+                snprintf(l1, sizeof(l1), TR("实时链路 (%s): %s %s  \xE2\x86\x92  %s (%dx %s · %d-bit)",
+                                            "Live (%s): %s %s  \xE2\x86\x92  %s (%dx %s · %d-bit)"),
+                         dev_tag, ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, sr_out,
+                         ainfo.os_factor, cb_live, ainfo.hw_bit_depth);
+            }
         } else {
-            snprintf(l1, sizeof(l1), TR("实时链路: %s %s  \xE2\x86\x92  %s 原生直通 (%d-bit%s)",
-                                        "Live Chain: %s %s  \xE2\x86\x92  %s Native (%d-bit%s)"),
-                     ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, sr_out,
-                     ainfo.hw_bit_depth, ainfo.direct_hw ? " hw" : "");
+            snprintf(l1, sizeof(l1), TR("实时链路 (%s): %s %s  \xE2\x86\x92  %s 原生直通 (%d-bit)",
+                                        "Live (%s): %s %s  \xE2\x86\x92  %s Native (%d-bit)"),
+                     dev_tag, ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, sr_out,
+                     ainfo.hw_bit_depth);
         }
     } else if (!ust.connected) {
-        snprintf(l1, sizeof(l1), "%s", TR("实时链路: 未接入 USB DAC（超采样仅对外接 USB DAC 生效）",
-                                          "Live Chain: No USB DAC (Oversampling applies to USB DAC)"));
+        snprintf(l1, sizeof(l1), TR("实时链路: 内置声卡独占就绪 (%s · 24-bit 44.1~192k · 无 DSD)",
+                                    "Live Chain: Built-in Direct Ready (%s · 24-bit 44.1-192k · PCM only)"),
+                 ust.hp_plugged ? "3.5mm" : TR("扬声器", "Speaker"));
     } else {
         snprintf(l1, sizeof(l1), TR("实时链路: USB DAC 就绪 (card %d · %s)",
                                     "Live Chain: USB DAC Ready (card %d · %s)"),
@@ -457,14 +468,25 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
                  platform_cpu_mode_label(platform_cpu_get_mode()),
                  platform_eco_mode_label(platform_eco_get_mode()),
                  ust.max_native_dsd_osr);
-    } else {
+    } else if (ust.connected) {
         snprintf(l2, sizeof(l2), TR("当前性能: 亮屏 %s · 息屏 %s · DAC DSD: DoP",
                                     "Current Power: CPU %s · Eco %s · DAC DSD: DoP"),
                  platform_cpu_mode_label(platform_cpu_get_mode()),
                  platform_eco_mode_label(platform_eco_get_mode()));
+    } else {
+        snprintf(l2, sizeof(l2), TR("性能: 亮屏 %s · 息屏 %s · 内置支持 44.1/48/96/192k (无 DSD)",
+                                    "Power: CPU %s · Eco %s · Built-in 44.1/48/96/192k (No DSD)"),
+                 platform_cpu_mode_label(platform_cpu_get_mode()),
+                 platform_eco_mode_label(platform_eco_get_mode()));
     }
 
-    if (om->is_dsd && ust.sw_vol_fallback && ust.max_native_dsd_osr < om->dsd_osr) {
+    if (om->is_dsd && !ust.connected) {
+        snprintf(l3, sizeof(l3), "%s", TR("⚠ 内置无 DSD，已安全回退 PCM 192k (DSD 偏好保留供 USB DAC)",
+                                          "⚠ Built-in has no DSD -> PCM 192k (DSD kept for USB DAC)"));
+    } else if (!ust.connected && g_os_out_mode == OS_OUT_PCM && !deficit) {
+        snprintf(l3, sizeof(l3), "%s", TR("提示: 内置 44.1k 超采样经高精度 48k 族升频 192k；关闭即 44.1k 0ppm 直通",
+                                          "Note: Built-in 44.1k OS resamples via 48k->192k; Off = 44.1k native"));
+    } else if (om->is_dsd && ust.sw_vol_fallback && ust.max_native_dsd_osr < om->dsd_osr) {
         snprintf(l3, sizeof(l3), "%s", TR("⚠ 当前 DAC 为软件音量模式，已自动回退 PCM 以保护 DoP 信号",
                                           "⚠ SW volume DAC detected; DoP auto-falls back to PCM"));
     } else if (om->is_dsd && !ainfo.os_is_native_dsd && ainfo.using_usb && ainfo.hw_bit_depth > 0 && ainfo.hw_bit_depth < 24) {
@@ -486,9 +508,9 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
                                           "Compute Margin: 100% DSP Bypass — zero CPU overhead"));
     }
 
-    draw_text(F_M, l1, S(48), S(127), W - S(96), 0, (ainfo.os_is_dop || ainfo.os_is_native_dsd) ? COL_PURP : (ainfo.using_usb ? ACCENT : GRAY));
+    draw_text(F_M, l1, S(48), S(127), W - S(96), 0, (ainfo.os_is_dop || ainfo.os_is_native_dsd) ? COL_PURP : (ainfo.out_route != ENGINE_ROUTE_DMIX ? ACCENT : GRAY));
     draw_text(F_S, l2, S(48), S(161), W - S(96), 0, WHITE);
-    draw_text(F_S, l3, S(48), S(186), W - S(96), 0, (deficit || (om->is_dsd && ust.sw_vol_fallback)) ? COL_WARN : GRAY);
+    draw_text(F_S, l3, S(48), S(186), W - S(96), 0, (deficit || (om->is_dsd && (!ust.connected || ust.sw_vol_fallback))) ? COL_WARN : GRAY);
 
     /* 5 HQPlayer-Style Decoupled Rows (y = 224..490, h = 48, step = 54) */
     const char *names[5] = {
@@ -501,8 +523,14 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
     };
 
     char vals[5][128];
-    snprintf(vals[0], sizeof(vals[0]), "%s  \xE2\x80\xBA",
-             g_ui_lang == LANG_ZH ? om->name_zh : om->name_en);
+    if (om->is_dsd && !ust.connected) {
+        snprintf(vals[0], sizeof(vals[0]), "%s [%s]  \xE2\x80\xBA",
+                 g_ui_lang == LANG_ZH ? om->name_zh : om->name_en,
+                 TR("内置→PCM", "Built-in->PCM"));
+    } else {
+        snprintf(vals[0], sizeof(vals[0]), "%s  \xE2\x80\xBA",
+                 g_ui_lang == LANG_ZH ? om->name_zh : om->name_en);
+    }
 
     if (g_os_out_mode == OS_OUT_OFF) {
         snprintf(vals[1], sizeof(vals[1]), "%s  \xE2\x80\xBA",
@@ -517,8 +545,10 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
 
     if (om->is_dsd) {
         int is_usbraw = ((ust.dac_fmt_mask & USBLINK_FMT_DSD_USBRAW) != 0u);
-        int dac_has_nat = (ust.max_native_dsd_osr >= om->dsd_osr);
-        if (om->requires_native) {
+        int dac_has_nat = (ust.connected && ust.max_native_dsd_osr >= om->dsd_osr);
+        if (!ust.connected) {
+            snprintf(vals[2], sizeof(vals[2]), "%s", TR("内置无 DSD · 自动回退 PCM 192k", "Built-in: No DSD -> PCM 192k"));
+        } else if (om->requires_native) {
             snprintf(vals[2], sizeof(vals[2]),
                      is_usbraw ? TR("原生 Native DSD%d (USB 直通 · 必选)", "Native DSD%d (USB Raw · Req)")
                                : TR("原生 Native DSD%d (hw 直驱 · 必选)", "Native DSD%d (hw · Req)"),
@@ -622,9 +652,24 @@ static void draw_tab_usb(int cr, int cg, int cb, int sr_, int sg_, int sb_, int 
                  ust.eq_enabled ? ust.active_preset_name : TR("已旁路 (Bit-Exact)", "Bypass"),
                  g_usb_cfg.enabled ? TR("开启", "On") : TR("关闭", "Off"));
     } else if (ust.daemon_alive) {
-        snprintf(u1, sizeof(u1), "%s", TR("UsbAudio 守护运行中 · 等待插入 Type-C DAC", "UsbAudio running · Waiting for USB DAC"));
-        snprintf(u2, sizeof(u2), "%s", TR("当前走内置 48 kHz S16 扬声器/3.5mm 链路", "Currently on built-in 48 kHz S16 output"));
-        u3[0] = '\0';
+        char sr_s[24];
+        fmt_rate_khz(ainfo.sample_rate > 0 ? ainfo.sample_rate : 44100, sr_s, sizeof(sr_s));
+        snprintf(u1, sizeof(u1), TR("UsbAudio 守护运行中 · 内置声卡独占就绪 (%s)",
+                                    "UsbAudio running · Built-in Direct (%s)"),
+                 ust.hp_plugged ? "3.5mm" : TR("扬声器", "Speaker"));
+        if (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT) {
+            snprintf(u2, sizeof(u2), TR("当前输出: 内置独占 %d-bit · %s · 独立内置 EQ",
+                                        "Active: Built-in Direct %d-bit · %s · Independent EQ"),
+                     ainfo.hw_bit_depth > 0 ? ainfo.hw_bit_depth : 24, sr_s);
+        } else {
+            snprintf(u2, sizeof(u2), TR("当前输出: 系统混音 16-bit · %s (等待 Type-C DAC)",
+                                        "Active: System Mix 16-bit · %s (Waiting USB DAC)"), sr_s);
+        }
+        snprintf(u3, sizeof(u3), TR("全局内置 EQ: %s · 插入 USB DAC 自动切换 USB 独立 EQ",
+                                    "Built-in EQ: %s · Auto-switches to USB EQ on DAC plug"),
+                 ust.builtin_eq_enabled
+                     ? (ust.builtin_active_preset_name[0] ? ust.builtin_active_preset_name : TR("已开启", "On"))
+                     : TR("已旁路 (Bit-Exact)", "Bypass"));
     } else {
         snprintf(u1, sizeof(u1), "%s", TR("UsbAudio 后台守护未运行", "UsbAudio daemon is not running"));
         snprintf(u2, sizeof(u2), "%s",
@@ -691,6 +736,8 @@ static void draw_os_picker_modal(int ar, int ag, int ab) {
     int fh_m   = fonts[F_M] ? TTF_FontHeight(fonts[F_M]) : S(26);
     int fh_s   = fonts[F_S] ? TTF_FontHeight(fonts[F_S]) : S(20);
     OsOutMode eff_out = (g_os_out_mode == OS_OUT_OFF) ? OS_OUT_PCM : g_os_out_mode;
+    UsbLinkState p_ust;
+    usbaudio_link_get_state(&p_ust);
 
     for (int vi = 0; vi < vis; vi++) {
         int ri = g_os_picker_scroll + vi;
@@ -704,8 +751,10 @@ static void draw_os_picker_modal(int ar, int ag, int ab) {
             if (g_os_picker_kind == 0) {
                 tc = (row->group == 1) ? COL_PURP : ACCENT;
                 gtitle = (row->group == 1)
-                    ? TR("1-bit DSD 调制引擎 · 绕过 DAC 内部 PCM 滤波", "1-bit DSD Modulators · Bypasses DAC PCM Filter")
-                    : TR("直通与 PCM 高倍超采样 · 全小尾巴通用", "Bit-Exact Bypass & PCM Oversampling");
+                    ? (p_ust.connected
+                        ? TR("1-bit DSD 调制引擎 · 绕过 DAC 内部 PCM 滤波", "1-bit DSD Modulators · Bypasses DAC PCM Filter")
+                        : TR("1-bit DSD 调制引擎 · 仅 USB DAC (内置自动回退 PCM)", "1-bit DSD Modulators · USB DAC Only (Built-in -> PCM)"))
+                    : TR("直通与 PCM 高倍超采样 · 全小尾巴与内置声卡通用", "Bit-Exact Bypass & PCM Oversampling (USB & Built-in)");
             } else {
                 tc = filter_group_color((OsFilterGroup)row->group);
                 gtitle = os_filter_group_label((OsFilterGroup)row->group, g_ui_lang == LANG_ZH);
@@ -734,6 +783,7 @@ static void draw_os_picker_modal(int ar, int ag, int ab) {
                          is_cur ? "\xE2\x9C\x93 " : "   ",
                          g_ui_lang == LANG_ZH ? om->name_zh : om->name_en);
                 if (m == OS_OUT_OFF) snprintf(req, sizeof(req), "%s", TR("0 LSB 直通", "0 LSB Bypass"));
+                else if (om->is_dsd && !p_ust.connected) { snprintf(req, sizeof(req), "%s", TR("仅USB·内置回退PCM", "USB only->PCM")); def = 1; }
                 else if (min_mhz == 0) snprintf(req, sizeof(req), "%s", TR("408M 极省兼容", "408M Eco OK"));
                 else snprintf(req, sizeof(req), "%s>=%dM", def ? "\xE2\x9A\xA0 " : "", min_mhz);
             } else {

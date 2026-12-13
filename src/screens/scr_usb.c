@@ -158,21 +158,28 @@ void draw_usb_audio(void) {
                  : (ainfo.hw_bit_depth == 32 ? "32-bit PCM"
                  : (ainfo.hw_bit_depth == 24 ? "24-bit PCM" : "16-bit PCM")));
     }
-    const char *eq_s = (ust.daemon_alive && ust.eq_enabled) ? ust.active_preset_name : TR("已旁路", "Bypass");
+    int active_is_bi = !ust.connected;
+    int active_eq_on = active_is_bi ? ust.builtin_eq_enabled : ust.eq_enabled;
+    const char *active_preset_nm = active_is_bi ? ust.builtin_active_preset_name : ust.active_preset_name;
+    const char *eq_s = (ust.daemon_alive && active_eq_on) ? active_preset_nm : TR("已旁路", "Bypass");
     char out_sr_s[24];
     if ((ainfo.os_is_native_dsd || ainfo.os_is_dop) && ainfo.os_factor >= 64) {
         snprintf(out_sr_s, sizeof(out_sr_s), "%.2f MHz", (44.1 * (double)ainfo.os_factor) / 1000.0);
     } else {
         fmt_rate_khz(ainfo.sample_rate, out_sr_s, sizeof(out_sr_s));
     }
-    if (ainfo.using_usb) {
-        snprintf(line2, sizeof(line2), TR("输出链路: %s%s \xC2\xB7 %s %s \xC2\xB7 EQ: %s",
-                                          "Output: %s%s \xC2\xB7 %s %s \xC2\xB7 EQ: %s"),
+    if (ainfo.out_route == ENGINE_ROUTE_USB) {
+        snprintf(line2, sizeof(line2), TR("输出链路: %s%s \xC2\xB7 %s %s \xC2\xB7 USB EQ: %s",
+                                          "Output: %s%s \xC2\xB7 %s %s \xC2\xB7 USB EQ: %s"),
                  fmt_buf, ainfo.os_is_native_dsd ? TR(" (USB直通)", " (USB Raw)") : (ainfo.direct_hw ? TR(" (hw直通)", " (hw)") : ""),
                  out_sr_s, g_usb_cfg.native_rate ? TR("原生", "Native") : TR("固定", "Fixed"), eq_s);
+    } else if (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT) {
+        snprintf(line2, sizeof(line2), TR("输出链路: %s (内置独占·%s) \xC2\xB7 %s \xC2\xB7 内置 EQ: %s",
+                                          "Output: %s (Built-in Direct·%s) \xC2\xB7 %s \xC2\xB7 EQ: %s"),
+                 fmt_buf, ust.hp_plugged ? "3.5mm" : TR("扬声器", "Spk"), out_sr_s, eq_s);
     } else {
-        snprintf(line2, sizeof(line2), TR("输出链路: %s \xC2\xB7 %s \xC2\xB7 内置扬声器",
-                                          "Output: %s \xC2\xB7 %s \xC2\xB7 Built-in Speaker"), fmt_buf, out_sr_s);
+        snprintf(line2, sizeof(line2), TR("输出链路: %s \xC2\xB7 %s \xC2\xB7 PlaybackDmix 混音",
+                                          "Output: %s \xC2\xB7 %s \xC2\xB7 PlaybackDmix"), fmt_buf, out_sr_s);
     }
 
     if (ust.daemon_alive && ust.connected && ust.card_index >= 0) {
@@ -188,49 +195,54 @@ void draw_usb_audio(void) {
                      ust.card_index, ust.card_name[0] ? ust.card_name : "USB Audio", ust.db_cur);
         }
     } else if (ust.daemon_alive) {
-        snprintf(line3, sizeof(line3), TR("守护 PID %d \xC2\xB7 %s \xC2\xB7 等待插入 Type-C 音频设备",
-                                          "Daemon PID %d \xC2\xB7 %s \xC2\xB7 Waiting for USB DAC"),
-                 ust.daemon_pid, (ust.eq_plugin_installed && ust.asound_hooked) ? TR("EQ已挂载", "EQ Ready") : TR("EQ未挂载", "No EQ"));
+        snprintf(line3, sizeof(line3), TR("守护 PID %d \xC2\xB7 %s \xC2\xB7 内置声卡 (%s · 独立 EQ 配置)",
+                                          "Daemon PID %d \xC2\xB7 %s \xC2\xB7 Built-in (%s · Device-Bound EQ)"),
+                 ust.daemon_pid, (ust.eq_plugin_installed && ust.asound_hooked) ? TR("EQ已挂载", "EQ Ready") : TR("EQ未挂载", "No EQ"),
+                 ust.hp_plugged ? "3.5mm" : TR("扬声器", "Speaker"));
     } else {
         snprintf(line3, sizeof(line3), "%s", TR("守护进程未运行 (按 A 立即启动 UsbAudio 后台服务)",
                                                 "Daemon not running (Press A to launch UsbAudio)"));
     }
 
     draw_text(F_M, line1, S(48), S(80),  W - S(96), 0, ainfo.playing_valid ? ACCENT : GRAY);
-    draw_text(F_S, line2, S(48), S(118), W - S(96), 0, ainfo.using_usb ? COL_BLUE : WHITE);
+    draw_text(F_S, line2, S(48), S(118), W - S(96), 0, ainfo.out_route != ENGINE_ROUTE_DMIX ? COL_BLUE : WHITE);
     draw_text(F_S, line3, S(48), S(150), W - S(96), 0, ust.daemon_alive ? GRAY : COL_ERR);
 
     const char *names[USB_OPT_COUNT] = {
         TR("USB DAC 硬件详情", "USB DAC Hardware Details"),
         TR("启用 USB 音频联动", "Enable USB Audio Link"),
         TR("高位深音频管线", "Hi-Res Audio Pipeline"),
-        TR("USB 采样率策略", "USB Sample Rate Policy"),
-        TR("热插拔自动响应", "Hotplug Auto Action"),
-        TR("当前 USB EQ 开关", "Global USB EQ"),
-        TR("当前 EQ 预设", "Active EQ Preset"),
+        TR("采样率策略 (USB/内置)", "Sample Rate Policy"),
+        TR("热插拔自动响应 (USB/3.5mm)", "Hotplug Auto Action"),
+        active_is_bi ? TR("内置声卡全局 EQ 开关", "Built-in Global EQ")
+                     : TR("USB DAC 全局 EQ 开关", "USB Global EQ"),
+        active_is_bi ? TR("内置声卡 EQ 预设", "Built-in EQ Preset")
+                     : TR("USB DAC EQ 预设", "USB EQ Preset"),
         TR("暗夜模式自动切 EQ", "Dim Mode Auto EQ"),
-        TR("USB EQ 开启时旁路内置 EQ", "Auto-Bypass Built-in EQ")
+        TR("全局 EQ 开启时旁路内置 EQ", "Auto-Bypass Player EQ")
     };
     char vals[USB_OPT_COUNT][96];
     if (ust.daemon_alive && ust.connected && ust.card_index >= 0) {
         snprintf(vals[0], sizeof(vals[0]), TR("%.26s \xC2\xB7 查看位深与采样率 \xE2\x80\xBA", "%.26s \xC2\xB7 View Formats \xE2\x80\xBA"),
                  ust.card_name[0] ? ust.card_name : "USB DAC");
     } else {
-        snprintf(vals[0], sizeof(vals[0]), "%s", TR("未接入外部 USB DAC", "No USB DAC Connected"));
+        snprintf(vals[0], sizeof(vals[0]), "%s",
+                 TR("当前内置直通 (24-bit 44.1~192k)", "Built-in Direct (24-bit 44.1-192k)"));
     }
     snprintf(vals[1], sizeof(vals[1]), "%s", g_usb_cfg.enabled ? TR("开", "On") : TR("关", "Off"));
     snprintf(vals[2], sizeof(vals[2]), "%s", g_usb_cfg.hi_res_32bit ? TR("高位深直通 (32/24-bit)", "Hi-Res (32/24-bit)") : TR("标准 16-bit", "Standard 16-bit"));
     snprintf(vals[3], sizeof(vals[3]), "%s", g_usb_cfg.native_rate ? TR("原生自适应直通", "Native Adaptive") : TR("固定 48 kHz", "Fixed 48 kHz"));
     snprintf(vals[4], sizeof(vals[4]), "%s  \xE2\x80\xBA", usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
-    snprintf(vals[5], sizeof(vals[5]), "%s", ust.eq_enabled ? TR("开启", "On") : TR("直通关闭 (Bypass)", "Bypass"));
-    snprintf(vals[6], sizeof(vals[6]), "%s  \xE2\x80\xBA", ust.active_preset_name[0] ? ust.active_preset_name : TR("平直原声 (Flat)", "Flat"));
+    snprintf(vals[5], sizeof(vals[5]), "%s", active_eq_on ? TR("开启", "On") : TR("直通关闭 (Bypass)", "Bypass"));
+    snprintf(vals[6], sizeof(vals[6]), "%s  \xE2\x80\xBA", active_preset_nm[0] ? active_preset_nm : TR("平直原声 (Flat)", "Flat"));
     snprintf(vals[7], sizeof(vals[7]), "%s  \xE2\x80\xBA", usbaudio_link_dim_eq_label(g_usb_cfg.dim_eq_preset));
     snprintf(vals[8], sizeof(vals[8]), "%s", g_usb_cfg.auto_bypass_builtin_eq ? TR("自动旁路 (防叠加)", "Auto Bypass") : TR("允许双 EQ 叠加", "Allow Dual EQ"));
 
+    int active_preset_idx = active_is_bi ? ust.builtin_active_preset_idx : ust.active_preset_idx;
     int accent_flags[USB_OPT_COUNT] = {
         (ust.daemon_alive && ust.connected), g_usb_cfg.enabled, g_usb_cfg.hi_res_32bit,
         g_usb_cfg.native_rate, g_usb_cfg.hotplug_mode != USB_HOTPLUG_MODE_OFF,
-        ust.eq_enabled, ust.active_preset_idx > 0, g_usb_cfg.dim_eq_preset != USB_DIM_EQ_NONE,
+        active_eq_on, active_preset_idx > 0, g_usb_cfg.dim_eq_preset != USB_DIM_EQ_NONE,
         g_usb_cfg.auto_bypass_builtin_eq
     };
     int fh_m = fonts[F_M] ? TTF_FontHeight(fonts[F_M]) : S(30);
@@ -478,14 +490,14 @@ static void step_usb_audio_option(int opt, int d, int is_a_press) {
     case 2:
         g_usb_cfg.hi_res_32bit = !g_usb_cfg.hi_res_32bit;
         settings_save();
-        if (g_usb_cfg.enabled && ust.connected) apply_usb_audio_route(0);
+        apply_usb_audio_route(0);
         ui_toast(g_usb_cfg.hi_res_32bit ? TR("高位深管线: 32/24-bit 原生直通", "Pipeline: Hi-Res 32/24-bit")
                                         : TR("高位深管线: 标准 16-bit", "Pipeline: Standard 16-bit"));
         break;
     case 3:
         g_usb_cfg.native_rate = !g_usb_cfg.native_rate;
         settings_save();
-        if (g_usb_cfg.enabled && ust.connected) apply_usb_audio_route(0);
+        apply_usb_audio_route(0);
         ui_toast(g_usb_cfg.native_rate ? TR("采样率策略: 原生自适应直通", "Sample Rate: Native Adaptive")
                                        : TR("采样率策略: 固定 48 kHz", "Sample Rate: Fixed 48 kHz"));
         break;
@@ -499,29 +511,41 @@ static void step_usb_audio_option(int opt, int d, int is_a_press) {
             apply_usb_hotplug((g_usb_cfg.hotplug_mode + d + USB_HOTPLUG_MODE_COUNT) % USB_HOTPLUG_MODE_COUNT);
         }
         break;
-    case 5:
-        if (!ust.eq_enabled && os_out_meta(g_os_out_mode)->is_dsd) {
+    case 5: {
+        int is_bi = !ust.connected;
+        int cur_on = is_bi ? ust.builtin_eq_enabled : ust.eq_enabled;
+        if (!is_bi && !cur_on && os_out_meta(g_os_out_mode)->is_dsd) {
             ui_toast(TR("DSD 模式不支持叠加 USB EQ（请先切回 PCM）",
                         "USB EQ blocked during DSD (switch to PCM first)"));
             break;
         }
-        if (usbaudio_link_set_eq_enabled(!ust.eq_enabled) == 0) {
+        if (usbaudio_link_set_eq_enabled_for(is_bi, !cur_on) == 0) {
             sync_builtin_eq_bypass();
-            ui_toast(!ust.eq_enabled ? TR("USB 全局 EQ 已开启", "USB Global EQ On")
-                                     : TR("USB 全局 EQ 已旁路", "USB Global EQ Bypassed"));
+            if (is_bi) {
+                ui_toast(!cur_on ? TR("内置声卡全局 EQ 已开启", "Built-in Global EQ On")
+                                 : TR("内置声卡全局 EQ 已旁路", "Built-in Global EQ Bypassed"));
+            } else {
+                ui_toast(!cur_on ? TR("USB 全局 EQ 已开启", "USB Global EQ On")
+                                 : TR("USB 全局 EQ 已旁路", "USB Global EQ Bypassed"));
+            }
         }
         break;
+    }
     case 6: {
+        int is_bi = !ust.connected;
+        int cur_idx = is_bi ? ust.builtin_active_preset_idx : ust.active_preset_idx;
         int n = usbaudio_link_preset_count();
         if (n > 0) {
             if (is_a_press) {
                 const char *opts[OPT_POPUP_MAX];
                 int cnt = (n < OPT_POPUP_MAX) ? n : OPT_POPUP_MAX;
                 for (int i = 0; i < cnt; i++) opts[i] = usbaudio_link_preset_name(i);
-                opt_popup_open(USBPOP_PRESET, TR("选择 USB EQ 预设", "Select USB EQ Preset"),
-                               opts, cnt, ust.active_preset_idx);
+                opt_popup_open(USBPOP_PRESET,
+                               is_bi ? TR("选择内置声卡 EQ 预设", "Select Built-in EQ Preset")
+                                     : TR("选择 USB EQ 预设", "Select USB EQ Preset"),
+                               opts, cnt, cur_idx);
             } else {
-                apply_usb_preset((ust.active_preset_idx + d + n) % n);
+                apply_usb_preset((cur_idx + d + n) % n);
             }
         }
         break;

@@ -85,11 +85,12 @@ void draw_eq(void) {
                    "Left/Right Band   Up/Down Gain   L1/R1 Preset   X Reset to default   B Done"));
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
+    int active_global_eq = ust.connected ? ust.eq_enabled : ust.builtin_eq_enabled;
     const char *eq_right = TR("应用于全部音乐", "applies to all music");
     if (engine_get_eq_bypass()) {
         eq_right = TR("已由 UsbAudio 全局 EQ 接管 (自动旁路)", "Bypassed (UsbAudio Global EQ active)");
-    } else if (usbaudio_link_is_eq_ready(&g_usb_cfg) && ust.eq_enabled && engine_has_active_eq()) {
-        eq_right = TR("注意: 与 UsbAudio EQ 双重叠加中!", "Warning: Stacked with UsbAudio EQ!");
+    } else if (usbaudio_link_is_eq_ready(&g_usb_cfg) && active_global_eq && engine_has_active_eq()) {
+        eq_right = TR("注意: 与 UsbAudio 全局 EQ 双重叠加中!", "Warning: Stacked with UsbAudio Global EQ!");
     }
     draw_title_header(TR("内置均衡器", "Equalizer"), eq_right);
 }

@@ -1,5 +1,31 @@
 # 更新日志 (Changelog)
 
+## v1.3.0 (2026-12-13)
+
+> **⚠️ 最低依赖说明**：内置声卡 24-bit 独占直通、设备绑定独立 EQ 与 3.5mm 热插拔联动需配套 **[UsbAudioBrick >= v2.0.0](https://github.com/Shizzle904/UsbAudioBrick/releases/tag/v2.0.0)**（依赖 `v2.0.0` 新增的全志 `sun50iw10-codec` `S24_LE` MSB 左对齐修复、`/tmp/usbeq_builtin_params.bin` 独立 SHM 与 `hp_plugged` 监听）。
+
+### 新增与优化
+- **内置声卡 24-bit 独占无损直通（默认前台独占，切后台自动释放）**：
+  - 未接 USB DAC 时，前台默认启用 `ENGINE_ROUTE_BUILTIN_DIRECT`（路线 A：`plughw:audiocodec,0` + `AUDIO_S32SYS` → `usbeq` → `S24_LE` 24-bit 直通），支持 `44.1 / 48 / 96 / 192 kHz` 按轨自适应与 PCM 超采样（`44.1 kHz` 关闭超采样时锁相 `22.5792 MHz` 0 ppm 独立时钟；开启超采样时经高精度 48k 族升频至 `192 kHz`）。
+  - 点击「后台继续播放」自动回退至 `PlaybackDmix` 与桌面/游戏无缝混音，返回前台自动重新接管 24-bit 独占直通。
+  - 内置声卡硬门禁禁用 Native DSD / DoP，保留用户为 USB DAC 配置的 DSD 偏好并在内置态自动安全回退至 PCM `192 kHz`（界面明确标注 `[内置→PCM]`）。
+- **USB DAC 与内置声卡「设备绑定独立 EQ」及 3.5mm 热插拔联动**：
+  - 随当前输出设备自动独立读写 USB EQ 与内置 EQ（`/tmp/usbeq_params.bin` / `/tmp/usbeq_builtin_params.bin` 及 `settings.json`），两套调音互不干扰；内置全局 EQ 开启时同样自动旁路播放器自带 EQ 防双重 EQ。
+  - 新增 3.5mm 耳机插拔实时感知：插入刷新状态徽章不中断播放，拔出按热插拔策略自动暂停防外放。
+- **播放界面动态多行布局与源文件完整详情**：
+  - 重构播放页状态提示区为流式自动折行胶囊组（输出路由 / 实际位深与采样率 / 超采样滤波器 / 设备绑定 EQ），彻底消除超长单行省略截断。
+  - 将原 `(PCM 16-bit)` 升级为动态自适应（1~2 行）的「正在播放文件详情」卡片，完整呈现编码格式、源位深、源采样率、比特率（kbps）与声道数。
+
+---
+
+## v1.2.0 (2026-12-12)
+
+### 新增与优化
+- 独立解耦 HQPlayer 风格两阶段 SoC 实时超采样与 1-bit DSD 引擎（5 款风格前置滤波 + 6 款高精度基准滤波，支持 `CLANS-7` / `Trellis-4` EC DSD64/128 及 `usbdevfs` 独占 `Native DSD256`）。
+- Lipshitz 5-tap 心理声学噪声整形抖动、动态真峰值（True-Peak ISP）防削波限幅器、三标签硬件中心与 `card 0` USB DAC 冷启动支持。
+
+---
+
 ## v1.1.3 (2026-12-04)
 
 ### 新增与优化

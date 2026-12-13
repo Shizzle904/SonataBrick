@@ -25,6 +25,40 @@ static FileStamp    g_state_stamp;
 static int          g_prev_alive = 0;
 static int          g_prev_connected = 0;
 static int          g_prev_card = -1;
+static int          g_prev_hp = 0;
+
+static int detect_builtin_card_index(void) {
+    for (int i = 0; i < 8; i++) {
+        char p[64];
+        snprintf(p, sizeof(p), "/proc/asound/card%d/id", i);
+        FILE *fp = fopen(p, "re");
+        if (!fp) continue;
+        char id[64] = "";
+        int ok = 0;
+        if (fgets(id, (int)sizeof(id), fp)) {
+            size_t l = strlen(id);
+            while (l > 0 && (id[l - 1] == '\n' || id[l - 1] == '\r' || id[l - 1] == ' ')) id[--l] = '\0';
+            if (strcmp(id, "audiocodec") == 0) ok = 1;
+        }
+        fclose(fp);
+        if (ok) return i;
+    }
+    return 0;
+}
+
+static void populate_builtin_defaults(void) {
+    static const int k_def_rates[4] = { 44100, 48000, 96000, 192000 };
+    if (g_usblink_state.builtin_card_index < 0) {
+        g_usblink_state.builtin_card_index = detect_builtin_card_index();
+    }
+    if (g_usblink_state.num_builtin_rates <= 0) {
+        for (int i = 0; i < 4; i++) g_usblink_state.builtin_rates[i] = k_def_rates[i];
+        g_usblink_state.num_builtin_rates = 4;
+    }
+    if (g_usblink_state.builtin_fmt_mask == 0u) {
+        g_usblink_state.builtin_fmt_mask = USBLINK_FMT_S16 | USBLINK_FMT_S24;
+    }
+}
 
 /* Joinable async daemon launcher state (R5) */
 static pthread_mutex_t g_launch_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -167,6 +201,48 @@ static void parse_state_json_if_changed(int force) {
     if (cJSON_IsString(v) && v->valuestring) {
         snprintf(g_usblink_state.hid_last_key, sizeof(g_usblink_state.hid_last_key), "%s", v->valuestring);
     }
+
+    /* Built-in audiocodec metadata (strictly additive) */
+    v = cJSON_GetObjectItemCaseSensitive(root, "builtin_card_index");
+    if (cJSON_IsNumber(v) && v->valueint >= 0) g_usblink_state.builtin_card_index = v->valueint;
+    else g_usblink_state.builtin_card_index = detect_builtin_card_index();
+
+    g_usblink_state.num_builtin_rates = 0;
+    cJSON *brarr = cJSON_GetObjectItemCaseSensitive(root, "builtin_rates");
+    if (cJSON_IsArray(brarr)) {
+        int n = cJSON_GetArraySize(brarr);
+        for (int i = 0; i < n && g_usblink_state.num_builtin_rates < USBLINK_MAX_RATES; i++) {
+            cJSON *el = cJSON_GetArrayItem(brarr, i);
+            if (cJSON_IsNumber(el) && el->valueint >= 8000) {
+                g_usblink_state.builtin_rates[g_usblink_state.num_builtin_rates++] = el->valueint;
+            }
+        }
+    }
+    unsigned int bmask = 0u;
+    cJSON *bfarr = cJSON_GetObjectItemCaseSensitive(root, "builtin_formats");
+    if (cJSON_IsArray(bfarr)) {
+        int n = cJSON_GetArraySize(bfarr);
+        for (int i = 0; i < n; i++) {
+            cJSON *el = cJSON_GetArrayItem(bfarr, i);
+            if (cJSON_IsString(el) && el->valuestring) {
+                if (strstr(el->valuestring, "S32")) bmask |= USBLINK_FMT_S32;
+                else if (strstr(el->valuestring, "S24")) bmask |= USBLINK_FMT_S24;
+                else if (strstr(el->valuestring, "S16")) bmask |= USBLINK_FMT_S16;
+            }
+        }
+    }
+    g_usblink_state.builtin_fmt_mask = bmask;
+    v = cJSON_GetObjectItemCaseSensitive(root, "hp_plugged");
+    if (cJSON_IsBool(v)) g_usblink_state.hp_plugged = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) g_usblink_state.hp_plugged = v->valueint ? 1 : 0;
+    v = cJSON_GetObjectItemCaseSensitive(root, "builtin_dmix_eq_hooked");
+    if (cJSON_IsBool(v)) g_usblink_state.builtin_dmix_eq_hooked = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) g_usblink_state.builtin_dmix_eq_hooked = v->valueint ? 1 : 0;
+    v = cJSON_GetObjectItemCaseSensitive(root, "builtin_eq_enabled");
+    if (cJSON_IsBool(v)) g_usblink_state.builtin_eq_enabled = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) g_usblink_state.builtin_eq_enabled = v->valueint ? 1 : 0;
+
+    populate_builtin_defaults();
     cJSON_Delete(root);
 
     if (g_usblink_state.connected && g_usblink_state.card_index >= 0) {
@@ -199,6 +275,8 @@ void usbaudio_link_init(void) {
 
     memset(&g_usblink_state, 0, sizeof(g_usblink_state));
     g_usblink_state.card_index = -1;
+    g_usblink_state.builtin_card_index = -1;
+    populate_builtin_defaults();
     usbaudio_eq_init();
 
     if (detect_installed_appdir(g_usblink_state.appdir, sizeof(g_usblink_state.appdir))) {
@@ -212,6 +290,7 @@ void usbaudio_link_init(void) {
     g_prev_alive = g_usblink_state.daemon_alive;
     g_prev_connected = g_usblink_state.connected;
     g_prev_card = g_usblink_state.card_index;
+    g_prev_hp = g_usblink_state.hp_plugged;
 }
 
 void usbaudio_link_shutdown(void) {
@@ -270,6 +349,7 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
         g_usblink_state.num_supported_rates = 0;
         g_usblink_state.dac_fmt_mask = 0u;
         g_usblink_state.max_native_dsd_osr = 0;
+        populate_builtin_defaults();
         if (!g_usblink_state.app_installed &&
             (force || g_last_app_probe_ms == 0 || (now_ms - g_last_app_probe_ms) >= 30000u)) {
             g_last_app_probe_ms = now_ms ? now_ms : 1u;
@@ -290,6 +370,10 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
             } else if (g_prev_connected && g_usblink_state.connected &&
                        g_usblink_state.card_index != g_prev_card && g_usblink_state.card_index >= 0) {
                 *out_event = USB_HOTPLUG_CONNECTED;
+            } else if (!g_usblink_state.connected && g_prev_hp && !g_usblink_state.hp_plugged) {
+                *out_event = USB_HOTPLUG_HP_UNPLUGGED;
+            } else if (!g_usblink_state.connected && !g_prev_hp && g_usblink_state.hp_plugged) {
+                *out_event = USB_HOTPLUG_HP_PLUGGED;
             }
         }
     }
@@ -297,6 +381,7 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
     g_prev_alive = alive;
     g_prev_connected = g_usblink_state.connected;
     g_prev_card = g_usblink_state.card_index;
+    g_prev_hp = g_usblink_state.hp_plugged;
 }
 
 int usbaudio_link_app_installed(void) {
@@ -446,12 +531,13 @@ void usbaudio_link_get_state(UsbLinkState *out) {
     *out = g_usblink_state;
     snprintf(out->active_preset_name, sizeof(out->active_preset_name), "%s",
              usbaudio_eq_localized_preset_name(out->active_preset_idx));
+    snprintf(out->builtin_active_preset_name, sizeof(out->builtin_active_preset_name), "%s",
+             usbaudio_eq_localized_preset_name(out->builtin_active_preset_idx));
 }
 
 int usbaudio_link_is_eq_ready(const UsbLinkConfig *cfg) {
-    if (!cfg || !cfg->enabled) return 0;
-    return (g_usblink_state.daemon_alive && g_usblink_state.connected &&
-            g_usblink_state.card_index >= 0 &&
+    (void)cfg;
+    return (g_usblink_state.daemon_alive &&
             g_usblink_state.eq_plugin_installed && g_usblink_state.asound_hooked) ? 1 : 0;
 }
 
