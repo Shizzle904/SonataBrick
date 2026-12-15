@@ -6,7 +6,6 @@
 /* Display / safe screen-off / dim night mode (/dev/disp ioctl, never fb0/blank) */
 void platform_set_display_opts(int use_ioctl, int use_backlight, int default_bl);
 void platform_set_dim_opts(int dim_bl, int overlay_alpha, int led_dim_pct);
-int  platform_disp_get_brightness(void);
 void platform_disp_set_brightness(int v);
 void platform_screen_off(SDL_Renderer *ren);
 void platform_screen_wake(void);

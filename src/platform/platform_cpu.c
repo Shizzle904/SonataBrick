@@ -262,34 +262,26 @@ static void cpu_write_gov(const char *gov) {
     }
 }
 
+static void cpu_write_policy_int(const char *leaf, int val) {
+    char p[112];
+    snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpufreq/policy0/%s", leaf);
+    if (sysfs_write_int(p, val)) return;
+    int ncores = cpu_core_count();
+    for (int i = 0; i < ncores; i++) {
+        snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/%s", i, leaf);
+        sysfs_write_int(p, val);
+    }
+}
+
 static void cpu_write_freq_range(int min_khz, int max_khz) {
     if (min_khz <= 0 || max_khz <= 0) return;
     if (min_khz > max_khz) min_khz = max_khz;
     int floor_khz = (cpu_navail > 0 && cpu_avail[0] < min_khz) ? cpu_avail[0] : min_khz;
-    int ncores = cpu_core_count();
 
-    if (!sysfs_write_int("/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", floor_khz)) {
-        for (int i = 0; i < ncores; i++) {
-            char p[96];
-            snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_min_freq", i);
-            sysfs_write_int(p, floor_khz);
-        }
-    }
-    if (!sysfs_write_int("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", max_khz)) {
-        for (int i = 0; i < ncores; i++) {
-            char p[96];
-            snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
-            sysfs_write_int(p, max_khz);
-        }
-    }
+    cpu_write_policy_int("scaling_min_freq", floor_khz);
+    cpu_write_policy_int("scaling_max_freq", max_khz);
     if (min_khz != floor_khz) {
-        if (!sysfs_write_int("/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", min_khz)) {
-            for (int i = 0; i < ncores; i++) {
-                char p[96];
-                snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_min_freq", i);
-                sysfs_write_int(p, min_khz);
-            }
-        }
+        cpu_write_policy_int("scaling_min_freq", min_khz);
     }
 }
 

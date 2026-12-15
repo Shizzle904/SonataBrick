@@ -16,7 +16,8 @@
 UiLang g_ui_lang = LANG_ZH;
 
 int           scr = SCR_GRID, dirty = 1, pending_song = -1, anim = 0;
-int           bg = 0, want_quit = 0, dbg = 0;
+int           bg = 0, dbg = 0;
+volatile sig_atomic_t want_quit = 0;
 int           g_keep_awake_cfg = 1;
 int           menu_open = 0, menu_col = 0, menu_sel = 0;
 int           menu_l_ids[14], menu_l_n = 0, menu_r_ids[14], menu_r_n = 0;
@@ -98,7 +99,10 @@ void cleanup(void) {
     dl_shutdown();
     resume_save();
     if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
-    if (usb_on) { if (system("sh ./usbmusic.sh stop >> app.log 2>&1")) {} }
+    if (usb_on || g_usb_toggling) {
+        if (system("sh ./usbmusic.sh stop >> app.log 2>&1")) {}
+        unlink("/tmp/vibe.usbbusy");
+    }
     platform_leave_foreground();
     platform_keep_awake_shutdown();
     platform_cpu_shutdown();
@@ -164,14 +168,14 @@ int main(int argc, char **argv) {
     TTF_Init();
     ev_base = SDL_RegisterEvents(1);
 
+    input_threads_start();
     FILE *pf = fopen(PID_PATH, "w");
     if (pf) { fprintf(pf, "%d\n", (int)getpid()); fclose(pf); }
-    mkfifo(CTL_PATH, 0666);
-    input_threads_start();
 
     if (gfx_init() < 0) { cleanup(); return 1; }
     platform_enter_foreground();
 
+    if (getenv("MUSIC_DIR")) music_root = getenv("MUSIC_DIR");
     char cwd[400] = ".";
     if (getcwd(cwd, sizeof cwd)) {}
     dl_init(cwd, music_root);
@@ -179,7 +183,6 @@ int main(int argc, char **argv) {
     sync_builtin_eq_bypass();
     atexit(cleanup);
 
-    if (getenv("MUSIC_DIR")) music_root = getenv("MUSIC_DIR");
     mkdir("cache", 0755);
     scan_cb(0);
     lib_scan(music_root, "cache/library2.tsv", scan_cb);
@@ -306,7 +309,13 @@ int main(int argc, char **argv) {
                     dirty = 1;
                 } else if (uev == USB_HOTPLUG_DISCONNECTED && g_usb_cfg.hotplug_mode >= USB_HOTPLUG_MODE_CONNECT_ONLY) {
                     apply_usb_audio_route(0);
-                    ui_toast(TR("USB DAC 已拔出，切回内置直通", "USB DAC unplugged (Built-in Direct)"));
+                    EngineAudioInfo post_ai;
+                    engine_get_audio_info(&post_ai);
+                    if (post_ai.out_route == ENGINE_ROUTE_BT) {
+                        ui_toast(TR("USB DAC 已拔出，切回蓝牙音频", "USB DAC unplugged (Bluetooth)"));
+                    } else {
+                        ui_toast(TR("USB DAC 已拔出，切回内置直通", "USB DAC unplugged (Built-in Direct)"));
+                    }
                     dirty = 1;
                 } else if (uev == USB_HOTPLUG_HP_UNPLUGGED && g_usb_cfg.hotplug_mode >= USB_HOTPLUG_MODE_FULL) {
                     engine_set_pause(1);

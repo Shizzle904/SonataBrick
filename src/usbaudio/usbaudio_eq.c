@@ -475,16 +475,8 @@ int usbaudio_link_select_preset_by_id_for(int is_builtin, const char *preset_id)
     return -1;
 }
 
-int usbaudio_link_set_eq_enabled(int enabled) {
-    return usbaudio_link_set_eq_enabled_for(!g_usblink_state.connected, enabled);
-}
-
 int usbaudio_link_select_preset(int preset_idx) {
     return usbaudio_link_select_preset_for(!g_usblink_state.connected, preset_idx);
-}
-
-int usbaudio_link_select_preset_by_id(const char *preset_id) {
-    return usbaudio_link_select_preset_by_id_for(!g_usblink_state.connected, preset_id);
 }
 
 const char *usbaudio_link_dim_eq_preset_id(int mode) {

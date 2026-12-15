@@ -45,7 +45,8 @@ int any_held(void) {
 void input_poll_repeat(Uint32 now) {
     if (__atomic_load_n(&bg, __ATOMIC_ACQUIRE)) return;
     for (int d = 0; d < 4; d++) {
-        if (held[d] && !platform_is_screen_off() && !platform_is_dim_mode() && now >= nextfire[d]) {
+        if (held[d] && !platform_is_screen_off() && !platform_is_dim_mode() &&
+            (int32_t)(now - nextfire[d]) >= 0) {
             nextfire[d] = now + 70;
             press(d);
         }
@@ -114,14 +115,6 @@ static void handle_cmd_code(int code) {
     case 7: want_quit = 1; break;
     }
     dirty = 1;
-}
-
-void handle_cmd(const char *s) {
-    if (!s) return;
-    int code = !strcmp(s, "toggle") ? 1 : !strcmp(s, "play") ? 2 : !strcmp(s, "pause") ? 3 :
-               !strcmp(s, "next") ? 4 : !strcmp(s, "prev") ? 5 : !strcmp(s, "show") ? 6 :
-               !strcmp(s, "quit") ? 7 : 0;
-    if (code) handle_cmd_code(code);
 }
 
 void process_event(const SDL_Event *e) {
@@ -206,28 +199,29 @@ void process_event(const SDL_Event *e) {
 }
 
 /* ============================ control FIFO & hotkey threads ============================ */
-static volatile int bg_thr_quit = 0;
+static int bg_thr_quit = 0;
 static pthread_t ctl_thr, hk_thr;
 static int ctl_thr_ok = 0, hk_thr_ok = 0;
 
 static void *ctl_main(void *a) {
     (void)a;
-    int fd = open(CTL_PATH, O_RDWR | O_CLOEXEC);
+    int fd = open(CTL_PATH, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return NULL;
     char buf[256];
-    while (!bg_thr_quit) {
+    while (!__atomic_load_n(&bg_thr_quit, __ATOMIC_ACQUIRE)) {
         struct pollfd p = { fd, POLLIN, 0 };
         int pr = poll(&p, 1, 200);
         if (pr <= 0) continue;
         ssize_t n = read(fd, buf, sizeof buf - 1);
-        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) break;
         buf[n] = 0;
-        for (char *l = strtok(buf, "\r\n"); l; l = strtok(NULL, "\r\n")) {
+        char *saveptr = NULL;
+        for (char *l = strtok_r(buf, "\r\n", &saveptr); l; l = strtok_r(NULL, "\r\n", &saveptr)) {
             int code = !strcmp(l, "toggle") ? 1 : !strcmp(l, "play") ? 2 : !strcmp(l, "pause") ? 3 :
                        !strcmp(l, "next") ? 4 : !strcmp(l, "prev") ? 5 : !strcmp(l, "show") ? 6 :
                        !strcmp(l, "quit") ? 7 : 0;
-            if (code && !bg_thr_quit) {
+            if (code && !__atomic_load_n(&bg_thr_quit, __ATOMIC_ACQUIRE)) {
                 SDL_Event ev;
                 SDL_zero(ev);
                 ev.type = ev_base;
@@ -284,7 +278,7 @@ void osd_toast(const char *text) {
 }
 
 static void fire_hotkey(int action) {
-    if (!bg) return;                          /* while the UI is visible, normal buttons apply */
+    if (!__atomic_load_n(&bg, __ATOMIC_ACQUIRE)) return; /* while UI is visible, normal buttons apply */
     Snap s;
     if (action == HK_PAUSE) {
         engine_toggle_pause();
@@ -302,6 +296,17 @@ static void fire_hotkey(int action) {
     }
 }
 
+static void js0_reset_fd(int *fd, unsigned *down, int *hat_x, int *hat_y, int *hat_val) {
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
+    *down = 0;
+    *hat_x = *hat_y = *hat_val = 0;
+    for (int k = 0; k < HK_N; k++) hks[k].armed = hks[k].fired = 0;
+    usleep(100000);
+}
+
 static void *hotkey_main(void *a) {
     (void)a;
     int fd = -1;
@@ -309,7 +314,7 @@ static void *hotkey_main(void *a) {
     /* D-pad hat state, decoded from js0 axes 6/7 (ABS_HAT0X/ABS_HAT0Y). */
     int hat_x = 0, hat_y = 0;
     int hat_val = 0;
-    while (!bg_thr_quit) {
+    while (!__atomic_load_n(&bg_thr_quit, __ATOMIC_ACQUIRE)) {
         if (fd < 0) {
             fd = open("/dev/input/js0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             if (fd < 0) {
@@ -323,26 +328,16 @@ static void *hotkey_main(void *a) {
         int pr = poll(&p, 1, 50);
         if (pr > 0) {
             if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                close(fd);
-                fd = -1;
-                down = 0;
-                hat_x = hat_y = hat_val = 0;
-                for (int k = 0; k < HK_N; k++) hks[k].armed = hks[k].fired = 0;
-                usleep(100000);
+                js0_reset_fd(&fd, &down, &hat_x, &hat_y, &hat_val);
                 continue;
             }
             struct jsev e;
-            while (!bg_thr_quit) {
+            while (!__atomic_load_n(&bg_thr_quit, __ATOMIC_ACQUIRE)) {
                 ssize_t nr = read(fd, &e, sizeof e);
                 if (nr < 0) {
                     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                     if (errno == EINTR) continue;
-                    close(fd);
-                    fd = -1;
-                    down = 0;
-                    hat_x = hat_y = hat_val = 0;
-                    for (int k = 0; k < HK_N; k++) hks[k].armed = hks[k].fired = 0;
-                    usleep(100000);
+                    js0_reset_fd(&fd, &down, &hat_x, &hat_y, &hat_val);
                     break;
                 }
                 if (nr != (ssize_t)sizeof e) break;
@@ -415,7 +410,7 @@ static void *hotkey_main(void *a) {
                 }
             }
         }
-        if (bg_thr_quit) break;
+        if (__atomic_load_n(&bg_thr_quit, __ATOMIC_ACQUIRE)) break;
         if (__atomic_load_n(&bg, __ATOMIC_ACQUIRE)) {
             for (int k = 0; k < HK_N; k++) {                             /* long-press hotkeys */
                 Hotkey *h = &hks[k];
@@ -433,7 +428,7 @@ static void *hotkey_main(void *a) {
 }
 
 void input_threads_start(void) {
-    bg_thr_quit = 0;
+    __atomic_store_n(&bg_thr_quit, 0, __ATOMIC_RELEASE);
     unlink(CTL_PATH);
     mkfifo(CTL_PATH, 0666);
     if (pthread_create(&ctl_thr, NULL, ctl_main, NULL) == 0) ctl_thr_ok = 1;
@@ -441,7 +436,7 @@ void input_threads_start(void) {
 }
 
 void input_threads_stop(void) {
-    bg_thr_quit = 1;
+    __atomic_store_n(&bg_thr_quit, 1, __ATOMIC_RELEASE);
     if (ctl_thr_ok) { pthread_join(ctl_thr, NULL); ctl_thr_ok = 0; }
     if (hk_thr_ok)  { pthread_join(hk_thr, NULL);  hk_thr_ok = 0; }
 }

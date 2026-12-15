@@ -63,7 +63,6 @@ typedef struct {
     int               out_hw_bits;      /* effective DAC bit depth: 1 (Native DSD), 16, 24, or 32 */
     int               out_direct_hw;    /* 1 if opened via hw:N,0 */
     unsigned int      out_native_dsd_fmt; /* 0 = PCM/DoP via SDL, else OS_DAC_FMT_DSD_* via ALSA */
-    uint8_t           dop_marker;       /* 0x05/0xFA continuity for DoP silence fill */
     int               ring_cap_frames;
     int               ring_wake_low;
 
@@ -171,6 +170,5 @@ void *decoder_main(void *arg);
 
 /* ---- audio_device.c ---- */
 void  device_plan_audio(int src_rate, const EngineAudioConfig *cfg, OsPlan *out_plan);
-int   device_select_target_rate(int src_rate, const EngineAudioConfig *cfg);
 int   device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
                                unsigned int native_dsd_fmt, int start_paused);

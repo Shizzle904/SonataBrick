@@ -5,6 +5,7 @@
 #include <string.h>
 #include <strings.h>
 #include <math.h>
+#include <unistd.h>
 
 /* ============================ input & config state ============================ */
 int bl_default = 128;
@@ -37,7 +38,8 @@ static void parse_hk(Hotkey *h, const char *v) {      /* "MENU+R1" or "MENU+SELE
     h->mask = 0; h->hold = 0; h->armed = h->fired = 0;
     char *at = strchr(b, '@');
     if (at) { *at = 0; h->hold = atoi(at + 1); }
-    for (char *t = strtok(b, "+ \t"); t; t = strtok(NULL, "+ \t")) {
+    char *saveptr = NULL;
+    for (char *t = strtok_r(b, "+ \t", &saveptr); t; t = strtok_r(NULL, "+ \t", &saveptr)) {
         int i = bt_from_name(t);
         if (i >= BT_A) h->mask |= 1u << i;
     }
@@ -104,6 +106,7 @@ void settings_save(void) {
             (int)engine_get_replaygain_mode(), (int)browse_get_sort(), g_lrc_view);
     for (int k = 0; k < 10; k++) fprintf(f, "%d%s", (int)lroundf(engine_eq_get(k)), k < 9 ? "," : "\n");
     fflush(f);
+    fsync(fileno(f));
     fclose(f);
     rename("settings.cfg.tmp", "settings.cfg");
 }
@@ -222,6 +225,8 @@ void resume_save(void) {
             q_kind ? q_kind : 1, sn.shuffle, sn.repeat, pos, g_songs[sn.song].path,
             (q_kind == 4) ? q_pl_name : "",
             (q_kind == 5) ? q_folder_dir : "");
+    fflush(f);
+    fsync(fileno(f));
     fclose(f);
     rename("resume.cfg.tmp", "resume.cfg");
 }

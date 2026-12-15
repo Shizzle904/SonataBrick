@@ -50,7 +50,7 @@ static void system_daemons_pause(void) {
             }
             cmd[nr] = '\0';
             if (strstr(cmd, "led_daemon.sh") != NULL || strstr(cmd, "cpumax_boot.sh") != NULL) {
-                if (kill(pid, SIGSTOP) == 0 && g_stopped_n < 32) {
+                if (g_stopped_n < 32 && kill(pid, SIGSTOP) == 0) {
                     g_stopped_pids[g_stopped_n++] = pid;
                 }
             }

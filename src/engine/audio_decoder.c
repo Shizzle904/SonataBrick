@@ -156,11 +156,21 @@ static int decode_track(int gen, int pos, double seek,
             aborted = (gen != g_eng.generation || g_eng.quit || g_eng.audio_reopening);
             start_paused = g_eng.paused;
             pthread_mutex_unlock(&g_eng.mu);
+            int open_rc = 0;
             if (!aborted) {
-                device_open_audio_locked(&local_cfg, plan.target_rate, plan.native_dsd_fmt, start_paused);
+                open_rc = device_open_audio_locked(&local_cfg, plan.target_rate, plan.native_dsd_fmt, start_paused);
             }
             pthread_mutex_unlock(&g_eng.dev_mu);
             if (aborted) { result = 0; goto end; }
+            if (open_rc < 0) {
+                fprintf(stderr, "[AUDIO] ERROR: device reopen failed at rate=%d, pausing playback\n",
+                        plan.target_rate);
+                pthread_mutex_lock(&g_eng.mu);
+                g_eng.paused = 1;
+                pthread_mutex_unlock(&g_eng.mu);
+                result = 0;
+                goto end;
+            }
 
             pthread_mutex_lock(&g_eng.mu);
             cur_rate = g_eng.out_rate;

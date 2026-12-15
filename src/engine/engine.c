@@ -59,12 +59,11 @@ void engine_wait_space_locked(int ms) {
 /* ---------- real-time audio callback ---------- */
 
 void engine_audio_cb(void *ud, Uint8 *stream, int len) {
-    (void)ud;
     static __thread int rt_done = 0;
     if (!rt_done) {
         rt_done = 1;
-        /* Keep Bluetooth writer at SCHED_OTHER so it never starves SCHED_OTHER bluealsa daemon */
-        if (g_eng.bt_dev == NULL) {
+        /* Keep Bluetooth writer (ud != NULL) at SCHED_OTHER so it never starves bluealsa */
+        if (ud == NULL) {
             struct sched_param sp;
             sp.sched_priority = 20;
             if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp)) {}
@@ -97,12 +96,13 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
         if (lw > g_eng.dbg_lock_max) g_eng.dbg_lock_max = lw;
     }
 
+    int was_muted = (g_eng.paused || g_eng.audio_reopening) ? 1 : 0;
     int avail = (int)(g_eng.wr_pos - g_eng.rd_pos);
     int max_n = (cb_f32 && cb_cap > 0) ? (want < cb_cap ? want : cb_cap) : 0;
-    int n = (g_eng.paused || g_eng.audio_reopening) ? 0 : (avail < max_n ? avail : max_n);
+    int n = was_muted ? 0 : (avail < max_n ? avail : max_n);
     if (g_eng.dbg_grace > 0) {
         g_eng.dbg_grace--;
-    } else if (!g_eng.paused && !g_eng.audio_reopening) {
+    } else if (!was_muted) {
         if (avail < g_eng.dbg_fill_min) g_eng.dbg_fill_min = avail;
         if (n < want && g_eng.cur_valid && !(g_eng.dec_finished && avail == 0)) {
             g_eng.dbg_underruns++;
@@ -121,6 +121,10 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
         }
     }
 
+    /* Snapshot outgoing track metadata so sleep-timer boundary cuts still process the tail
+     * with the outgoing track's DoP/dither/ReplayGain flags instead of the next track's. */
+    Mark out_cur = g_eng.cur;
+    int out_cur_valid = g_eng.cur_valid;
     int stop_hit = 0;
     while (g_eng.nmarks > 0 && g_eng.marks[0].frame <= g_eng.rd_pos) {
         if (g_eng.cur_valid && g_eng.sleep_stop_mode > 0) {
@@ -175,14 +179,17 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
     int src_needs_dither = 0;
     int is_dop = 0;
     int is_native_dsd = (native_dsd_fmt != 0u) ? 1 : 0;
-    int is_muted_state = (g_eng.paused || g_eng.audio_reopening) ? 1 : 0;
-    if (g_eng.cur_valid) {
-        src_needs_dither = g_eng.cur.needs_dither;
-        is_dop = (!is_muted_state && !is_native_dsd && g_eng.cur.is_dop && fmt == AUDIO_S32SYS && hw_bits >= 24) ? 1 : 0;
+    const Mark *eff_cur = (stop_hit && out_cur_valid) ? &out_cur
+                        : (g_eng.cur_valid ? &g_eng.cur : NULL);
+    if (eff_cur) {
+        src_needs_dither = eff_cur->needs_dither;
+        /* Gate DoP/DSD on pre-EOF/pre-boundary was_muted so the final block of a DoP track
+         * is NEVER reinterpreted as float PCM (which would emit full-scale digital noise). */
+        is_dop = (!was_muted && !is_native_dsd && eff_cur->is_dop && fmt == AUDIO_S32SYS && hw_bits >= 24) ? 1 : 0;
         ReplayGainMode m = engine_get_replaygain_mode();
-        if (m == RG_TRACK && g_eng.cur.rg_track_gain > 0.01f) cur_rg_gain = g_eng.cur.rg_track_gain;
-        else if (m == RG_ALBUM && g_eng.cur.rg_album_gain > 0.01f) cur_rg_gain = g_eng.cur.rg_album_gain;
-        else if (m == RG_ALBUM && g_eng.cur.rg_track_gain > 0.01f) cur_rg_gain = g_eng.cur.rg_track_gain;
+        if (m == RG_TRACK && eff_cur->rg_track_gain > 0.01f) cur_rg_gain = eff_cur->rg_track_gain;
+        else if (m == RG_ALBUM && eff_cur->rg_album_gain > 0.01f) cur_rg_gain = eff_cur->rg_album_gain;
+        else if (m == RG_ALBUM && eff_cur->rg_track_gain > 0.01f) cur_rg_gain = eff_cur->rg_track_gain;
     }
 
     if (n > 0 && (g_eng.wr_pos - g_eng.rd_pos) < g_eng.ring_wake_low) {
@@ -192,7 +199,7 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
 
     if (is_native_dsd) {
         /* 100% bit-exact ALSA Native DSD passthrough (0x69 balanced idle on mute/underrun) */
-        if (!is_muted_state && n > 0 && cb_f32) {
+        if (!was_muted && n > 0 && cb_f32) {
             if (bpf == RING_BPF) {
                 memcpy(stream, cb_f32, (size_t)n * (size_t)RING_BPF);
             } else {
@@ -257,11 +264,12 @@ void engine_play_locked(int pos, double seek, int keep_pause) {
 }
 
 void engine_apply_pause(void) {
+    /* Consistent lock order (dev_mu -> mu) eliminates pause/unpause TOCTOU inversion */
+    pthread_mutex_lock(&g_eng.dev_mu);
     pthread_mutex_lock(&g_eng.mu);
     int p = g_eng.paused;
     pthread_mutex_unlock(&g_eng.mu);
 
-    pthread_mutex_lock(&g_eng.dev_mu);
     if (g_eng.dsd_dev) os_alsa_dsd_pause(g_eng.dsd_dev, p);
     if (g_eng.bt_dev)  os_alsa_bt_pause(g_eng.bt_dev, p);
     if (g_eng.dev) SDL_PauseAudioDevice(g_eng.dev, p);
@@ -445,12 +453,7 @@ void engine_reset(void) {
     pthread_mutex_unlock(&g_eng.mu);
 
     dsp_reset_state();
-
-    pthread_mutex_lock(&g_eng.dev_mu);
-    if (g_eng.dsd_dev) os_alsa_dsd_pause(g_eng.dsd_dev, 1);
-    if (g_eng.bt_dev)  os_alsa_bt_pause(g_eng.bt_dev, 1);
-    if (g_eng.dev) SDL_PauseAudioDevice(g_eng.dev, 1);
-    pthread_mutex_unlock(&g_eng.dev_mu);
+    engine_apply_pause();
 }
 
 void engine_resize(void) {
@@ -562,12 +565,7 @@ void engine_set_pause(int p) {
         pthread_cond_broadcast(&g_eng.cv_space);
     }
     pthread_mutex_unlock(&g_eng.mu);
-
-    pthread_mutex_lock(&g_eng.dev_mu);
-    if (g_eng.dsd_dev) os_alsa_dsd_pause(g_eng.dsd_dev, p);
-    if (g_eng.bt_dev)  os_alsa_bt_pause(g_eng.bt_dev, p);
-    if (g_eng.dev) SDL_PauseAudioDevice(g_eng.dev, p);
-    pthread_mutex_unlock(&g_eng.dev_mu);
+    engine_apply_pause();
 }
 
 void engine_toggle_pause(void) {

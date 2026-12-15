@@ -164,8 +164,8 @@ static void *alsa_dsd_writer_thread(void *arg) {
     sp.sched_priority = 10;
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
 
-    while (!d->quit) {
-        if (d->paused) {
+    while (!__atomic_load_n(&d->quit, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&d->paused, __ATOMIC_ACQUIRE)) {
             /* Keep DAC DSD clock locked with silent 0x69 idle pattern to eliminate click/pop */
             memset(d->buf, 0x69, (size_t)d->buf_bytes);
         } else if (d->cb) {
@@ -176,7 +176,7 @@ static void *alsa_dsd_writer_thread(void *arg) {
 
         const uint8_t *p = d->buf;
         snd_pcm_uframes_t rem = (snd_pcm_uframes_t)d->period_frames;
-        while (rem > 0 && !d->quit) {
+        while (rem > 0 && !__atomic_load_n(&d->quit, __ATOMIC_ACQUIRE)) {
             snd_pcm_sframes_t n = g_alsa.pcm_writei(d->pcm, p, rem);
             if (n > 0) {
                 p += (size_t)n * (size_t)d->bytes_per_frame;
@@ -325,7 +325,7 @@ void os_alsa_dsd_close(OsAlsaDsdDev *dev) {
         free(dev);
         return;
     }
-    dev->quit = 1;
+    __atomic_store_n(&dev->quit, 1, __ATOMIC_RELEASE);
     if (dev->thr_ok) {
         pthread_join(dev->thr, NULL);
         dev->thr_ok = 0;
@@ -345,7 +345,7 @@ void os_alsa_dsd_pause(OsAlsaDsdDev *dev, int pause_on) {
         os_usb_dsd_pause(dev->usb, pause_on);
         return;
     }
-    dev->paused = pause_on ? 1 : 0;
+    __atomic_store_n(&dev->paused, pause_on ? 1 : 0, __ATOMIC_RELEASE);
 }
 
 int os_alsa_dsd_bytes_per_frame(const OsAlsaDsdDev *dev) {
@@ -372,11 +372,12 @@ struct OsAlsaBtDev {
     int16_t          *s16_buf;     /* on-the-fly S32->S16 fallback buffer if bluealsa rejects S32_LE */
 
     pthread_t         thr;
+    pthread_mutex_t   cb_mu;       /* serializes callback invocation with close() */
     int               thr_ok;
-    volatile int      quit;
-    volatile int      paused;
-    volatile int      exited;
-    volatile int      detached;    /* 0=joined, 1=caller detached (thread frees), 2=thread finished */
+    int               quit;
+    int               paused;
+    int               exited;
+    int               detached;    /* 0=joined, 1=caller detached (thread frees), 2=thread finished */
 };
 
 static snd_pcm_t *open_bt_pcm_async(int req_rate, int want_24bit, int *out_downshift_s16,
@@ -482,12 +483,17 @@ static void *alsa_bt_writer_thread(void *arg) {
             logged_flow = 0;
         }
 
-        if (__atomic_load_n(&d->quit, __ATOMIC_ACQUIRE)) break;
-        if (d->cb) {
-            d->cb(d->userdata, d->buf, d->buf_bytes);
-        } else {
-            memset(d->buf, 0, (size_t)d->buf_bytes);
+        pthread_mutex_lock(&d->cb_mu);
+        int stop_now = __atomic_load_n(&d->quit, __ATOMIC_ACQUIRE);
+        if (!stop_now) {
+            if (d->cb) {
+                d->cb(d->userdata, d->buf, d->buf_bytes);
+            } else {
+                memset(d->buf, 0, (size_t)d->buf_bytes);
+            }
         }
+        pthread_mutex_unlock(&d->cb_mu);
+        if (stop_now) break;
 
         const uint8_t *p = d->buf;
         int write_bpf = d->bytes_per_frame;
@@ -564,6 +570,7 @@ static void *alsa_bt_writer_thread(void *arg) {
     __atomic_store_n(&d->exited, 1, __ATOMIC_RELEASE);
     int prev_det = __atomic_exchange_n(&d->detached, 2, __ATOMIC_ACQ_REL);
     if (prev_det == 1) {
+        pthread_mutex_destroy(&d->cb_mu);
         free(d->s16_buf);
         free(d->buf);
         free(d);
@@ -577,7 +584,8 @@ OsAlsaBtDev *os_alsa_bt_open(int rate, int want_24bit, OsAlsaDsdCallback cb, voi
 
     OsAlsaBtDev *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
-    snprintf(d->dev_name, sizeof(d->dev_name), "bluealsa");
+    snprintf(d->dev_name, sizeof(d->dev_name), "%s",
+             access("/tmp/btaudio_rt/20-bluealsa.bg.conf", R_OK) == 0 ? "bluealsa_direct" : "bluealsa");
     d->rate = rate;
     d->want_24bit = want_24bit ? 1 : 0;
     d->hw_bits = want_24bit ? 24 : 16;
@@ -594,9 +602,11 @@ OsAlsaBtDev *os_alsa_bt_open(int rate, int want_24bit, OsAlsaDsdCallback cb, voi
         free(d);
         return NULL;
     }
+    pthread_mutex_init(&d->cb_mu, NULL);
     d->paused = 1;
 
     if (pthread_create(&d->thr, NULL, alsa_bt_writer_thread, d) != 0) {
+        pthread_mutex_destroy(&d->cb_mu);
         free(d->s16_buf);
         free(d->buf);
         free(d);
@@ -610,22 +620,28 @@ void os_alsa_bt_close(OsAlsaBtDev *dev) {
     if (!dev) return;
     __atomic_store_n(&dev->quit, 1, __ATOMIC_RELEASE);
     if (dev->thr_ok) {
+        /* Wait for any in-flight callback to finish; prevents callback after close returns */
+        pthread_mutex_lock(&dev->cb_mu);
+        pthread_mutex_unlock(&dev->cb_mu);
         /* Bounded 300ms wait so BlueALSA D-Bus stall can NEVER freeze UI/startup/exit */
         for (int i = 0; i < 30 && !__atomic_load_n(&dev->exited, __ATOMIC_ACQUIRE); i++) {
             usleep(10000);
         }
+        pthread_t thr = dev->thr;
         int prev_det = __atomic_exchange_n(&dev->detached, 1, __ATOMIC_ACQ_REL);
-        if (prev_det == 2 || __atomic_load_n(&dev->exited, __ATOMIC_ACQUIRE)) {
-            pthread_join(dev->thr, NULL);
+        if (prev_det == 2) {
+            pthread_join(thr, NULL);
+            pthread_mutex_destroy(&dev->cb_mu);
             free(dev->s16_buf);
             free(dev->buf);
             free(dev);
         } else {
             fprintf(stderr, "[AUDIO] BT close exceeded 300ms, detaching cleanup thread\n");
-            pthread_detach(dev->thr);
+            pthread_detach(thr);
         }
         return;
     }
+    pthread_mutex_destroy(&dev->cb_mu);
     free(dev->s16_buf);
     free(dev->buf);
     free(dev);

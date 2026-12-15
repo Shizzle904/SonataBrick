@@ -4,6 +4,7 @@
 #include <SDL.h>
 #include <SDL_ttf.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stddef.h>
 #include "library.h"
@@ -51,18 +52,6 @@ enum { SLEEP_OFF = 0, SLEEP_15M, SLEEP_30M, SLEEP_45M, SLEEP_60M, SLEEP_TRACK, S
 enum { VK_ALBUMS, VK_ARTISTS, VK_SONGS, VK_FOLDERS, VK_ARTIST_ALBUMS, VK_ALBUM_SONGS, VK_DOWNLOAD, VK_PLAYLISTS, VK_PL_SONGS };
 enum { KR_NONE, KR_CHANGED, KR_SUBMIT, KR_CANCEL, KR_RIGHT };
 enum { DS_HOME, DS_KEYS, DS_SEARCH, DS_QUEUE };
-
-typedef enum {
-    MODAL_NONE = 0,
-    MODAL_MENU,
-    MODAL_SUB_AUDIO,
-    MODAL_SUB_HW,
-    MODAL_THEME,
-    MODAL_PICK_PL,
-    MODAL_QUEUE,
-    MODAL_CONTROLS,
-    MODAL_POWEROFF
-} ModalKind;
 
 /* ============================ Shared Structs ============================ */
 typedef struct { unsigned mask; int hold, armed, fired; Uint32 t0; } Hotkey;
@@ -114,7 +103,8 @@ extern int    axis_l2, axis_r2;
 
 /* Core app state (owned by main.c) */
 extern int           scr, dirty, pending_song, anim;
-extern int           bg, want_quit, dbg;
+extern int           bg, dbg;
+extern volatile sig_atomic_t want_quit;
 extern int           g_keep_awake_cfg;
 extern int           menu_open, menu_col, menu_sel;
 extern int           menu_l_ids[14], menu_l_n, menu_r_ids[14], menu_r_n;
@@ -313,7 +303,6 @@ void input_threads_stop(void);
 int  any_held(void);
 void input_reset_state(void);
 void input_poll_repeat(Uint32 now);
-void handle_cmd(const char *s);
 void process_event(const SDL_Event *e);
 void press(int bt);
 void osd_toast(const char *text);

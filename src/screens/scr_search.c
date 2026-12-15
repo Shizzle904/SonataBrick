@@ -16,7 +16,8 @@ static void search_update(void) {
     snres = 0; ssel = 0; srow = 0;
     char buf[200]; snprintf(buf, sizeof buf, "%s", skb.text);
     char *tok[8]; int nt = 0;
-    for (char *p = strtok(buf, " "); p && nt < 8; p = strtok(NULL, " ")) tok[nt++] = p;
+    char *saveptr = NULL;
+    for (char *p = strtok_r(buf, " ", &saveptr); p && nt < 8; p = strtok_r(NULL, " ", &saveptr)) tok[nt++] = p;
     if (!nt) return;
     for (int q = 0; q < g_nsongs && snres < 400; q++) {
         int i = g_sorted[q]; const Song *s = &g_songs[i]; int ok = 1;

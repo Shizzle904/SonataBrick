@@ -160,9 +160,7 @@ int         usbaudio_link_is_eq_ready(const UsbLinkConfig *cfg);
 int         usbaudio_link_preset_count(void);
 const char *usbaudio_link_preset_name(int idx);
 
-int         usbaudio_link_set_eq_enabled(int enabled);
 int         usbaudio_link_select_preset(int preset_idx);
-int         usbaudio_link_select_preset_by_id(const char *preset_id);
 int         usbaudio_link_set_eq_enabled_for(int is_builtin, int enabled);
 int         usbaudio_link_select_preset_for(int is_builtin, int preset_idx);
 int         usbaudio_link_select_preset_by_id_for(int is_builtin, const char *preset_id);

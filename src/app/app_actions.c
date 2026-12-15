@@ -53,7 +53,8 @@ void set_bluealsa_bg_yield(int enable) {
 }
 
 void enter_bg(void) {
-    menu_open = 0;
+    close_all_modals_safe();
+    g_poweroff_modal = 0;
     __atomic_store_n(&bg, 1, __ATOMIC_RELEASE);
     input_reset_state();
     if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
@@ -176,6 +177,11 @@ void rescan_library(void) {
     browse_free();
     browse_build();
     fav_invalidate();
+    folder_invalidate();
+    lyrics_free(&g_lrc);
+    g_lrc_song = -1;
+    g_lrc_scroll = 0;
+    seek_cancel();
     art_loader_thumbs_realloc();
     engine_resize();
     vd = 0;
@@ -321,39 +327,34 @@ void sleep_fmt_badge(Uint32 now, char *out, size_t n) {
     if (g_sleep_mode == SLEEP_OFF) return;
     if (g_sleep_mode == SLEEP_TRACK) { snprintf(out, n, "%s", TR("定时: 本曲后", "Sleep: Track")); return; }
     if (g_sleep_mode == SLEEP_ALBUM) { snprintf(out, n, "%s", TR("定时: 本专后", "Sleep: Album")); return; }
-    if (g_sleep_end_ms > now) {
+    if (g_sleep_end_ms != 0 && (int32_t)(g_sleep_end_ms - now) > 0) {
         Uint32 rem = (g_sleep_end_ms - now + 999u) / 1000u;
         snprintf(out, n, "zzZ %u:%02u", (unsigned)(rem / 60u), (unsigned)(rem % 60u));
+    }
+}
+
+static void sleep_finish_now(void) {
+    g_sleep_mode = SLEEP_OFF;
+    g_sleep_end_ms = 0;
+    engine_set_pause(1);
+    engine_set_master_gain(app_base_master_gain());
+    resume_save();
+    if (!__atomic_load_n(&bg, __ATOMIC_ACQUIRE)) {
+        ui_toast(TR("睡眠定时已到，已暂停播放", "Sleep timer ended — paused"));
+        if (!platform_is_screen_off()) screen_off_enter();
+        dirty = 1;
     }
 }
 
 /* Sleep timer tick (15s linear fade-out, pause, LED/screen off) */
 void sleep_tick(Uint32 now) {
     if (engine_consume_sleep_stop()) {
-        g_sleep_mode = SLEEP_OFF;
-        g_sleep_end_ms = 0;
-        engine_set_pause(1);
-        engine_set_master_gain(app_base_master_gain());
-        resume_save();
-        if (!bg) {
-            ui_toast(TR("睡眠定时已到，已暂停播放", "Sleep timer ended — paused"));
-            if (!platform_is_screen_off()) screen_off_enter();
-            dirty = 1;
-        }
+        sleep_finish_now();
         return;
     }
     if (g_sleep_mode >= SLEEP_15M && g_sleep_mode <= SLEEP_60M && g_sleep_end_ms != 0) {
         if ((int32_t)(g_sleep_end_ms - now) <= 0) {
-            g_sleep_mode = SLEEP_OFF;
-            g_sleep_end_ms = 0;
-            engine_set_pause(1);
-            engine_set_master_gain(app_base_master_gain());
-            resume_save();
-            if (!bg) {
-                ui_toast(TR("睡眠定时已到，已暂停播放", "Sleep timer ended — paused"));
-                if (!platform_is_screen_off()) screen_off_enter();
-                dirty = 1;
-            }
+            sleep_finish_now();
         } else {
             Uint32 rem = g_sleep_end_ms - now;
             float base_g = app_base_master_gain();
@@ -529,7 +530,10 @@ void set_dim_mode_with_eq(int on) {
     int was_dim = platform_is_dim_mode();
     platform_set_dim_mode(on);
     if (on && !was_dim) {
-        if (g_usb_cfg.dim_eq_preset != USB_DIM_EQ_NONE && usbaudio_link_is_eq_ready(&g_usb_cfg)) {
+        EngineAudioInfo ainfo;
+        engine_get_audio_info(&ainfo);
+        if (ainfo.out_route != ENGINE_ROUTE_BT &&
+            g_usb_cfg.dim_eq_preset != USB_DIM_EQ_NONE && usbaudio_link_is_eq_ready(&g_usb_cfg)) {
             const char *target_id = usbaudio_link_dim_eq_preset_id(g_usb_cfg.dim_eq_preset);
             if (target_id) {
                 UsbLinkState ust;

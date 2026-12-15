@@ -499,6 +499,7 @@ static SDL_Texture *get_round_fill_tex(void) {
 
 static SDL_Texture *get_round_outline_tex(int r, int t) {
     if (!ren || r <= 0 || t <= 0) return NULL;
+    if (r > 48) r = 48;
     for (int i = 0; i < R_OUTLINE_CACHE_N; i++)
         if (g_round_outlines[i].tex && g_round_outlines[i].r == r && g_round_outlines[i].t == t)
             return g_round_outlines[i].tex;
@@ -666,6 +667,7 @@ void draw_round_outline(int x, int y, int w, int h, int r, int thick, int cr, in
     }
     if (r > w / 2) r = w / 2;
     if (r > h / 2) r = h / 2;
+    if (r > 48) r = 48;
     if (thick * 2 >= w || thick * 2 >= h) { fill_round(x, y, w, h, r, cr, cg, cb, ca); return; }
     SDL_Texture *tex = get_round_outline_tex(r, thick);
     if (!tex) return;
@@ -696,6 +698,7 @@ void draw_placeholder(int x, int y, int sz, int big) {
 }
 
 void fmt_time(double s, char *o) {
+    if (s < 0.0) s = 0.0;
     int t = (int)s;
     snprintf(o, 16, "%d:%02d", t / 60, t % 60);
 }

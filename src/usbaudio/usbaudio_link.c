@@ -30,18 +30,23 @@ static int          g_prev_hp = 0;
 static int          g_prev_bt_connected = 0;
 static int          g_prev_bt_rate = 0;
 static char         g_prev_bt_codec[24] = "";
-static struct stat  g_bt_state_stamp;
+static FileStamp    g_bt_state_stamp;
+
+static void clear_btaudio_state(void) {
+    memset(&g_bt_state_stamp, 0, sizeof(g_bt_state_stamp));
+    g_usblink_state.bt_connected = 0;
+    g_usblink_state.bt_dev_name[0] = '\0';
+    g_usblink_state.bt_codec[0] = '\0';
+    g_usblink_state.bt_format[0] = '\0';
+    g_usblink_state.bt_sample_rate = 0;
+    g_usblink_state.bt_bit_depth = 0;
+}
 
 static void parse_btaudio_state(int force) {
     const char *bt_path = "/tmp/btaudio_state.json";
     struct stat st;
     if (stat(bt_path, &st) != 0) {
-        g_usblink_state.bt_connected = 0;
-        g_usblink_state.bt_dev_name[0] = '\0';
-        g_usblink_state.bt_codec[0] = '\0';
-        g_usblink_state.bt_format[0] = '\0';
-        g_usblink_state.bt_sample_rate = 0;
-        g_usblink_state.bt_bit_depth = 0;
+        clear_btaudio_state();
         return;
     }
     int bt_alive = 0;
@@ -49,25 +54,32 @@ static void parse_btaudio_state(int force) {
         FILE *pf = fopen("/tmp/btaudio_daemon.pid", "re");
         if (pf) {
             int bpid = 0;
-            if (fscanf(pf, "%d", &bpid) == 1 && bpid > 1 && kill((pid_t)bpid, 0) == 0) bt_alive = 1;
+            if (fscanf(pf, "%d", &bpid) == 1 && bpid > 1 && kill((pid_t)bpid, 0) == 0) {
+                char cpath[64];
+                snprintf(cpath, sizeof(cpath), "/proc/%d/cmdline", bpid);
+                FILE *cf = fopen(cpath, "rbe");
+                if (cf) {
+                    char cmd[256];
+                    size_t cn = fread(cmd, 1, sizeof(cmd) - 1, cf);
+                    fclose(cf);
+                    for (size_t i = 0; i < cn; i++) if (cmd[i] == '\0') cmd[i] = ' ';
+                    cmd[cn] = '\0';
+                    if (strstr(cmd, "btaudio_daemon")) bt_alive = 1;
+                }
+            }
             fclose(pf);
         }
     }
     if (!bt_alive) {
-        g_usblink_state.bt_connected = 0;
-        g_usblink_state.bt_sample_rate = 0;
-        g_usblink_state.bt_bit_depth = 0;
+        clear_btaudio_state();
         return;
     }
-    if (!force &&
-        st.st_ino == g_bt_state_stamp.st_ino &&
-        st.st_mtime == g_bt_state_stamp.st_mtime &&
-        st.st_size == g_bt_state_stamp.st_size) {
+    if (!force && usblink_stamp_matches(&g_bt_state_stamp, &st)) {
         return;
     }
-    g_bt_state_stamp = st;
+    usblink_stamp_set(&g_bt_state_stamp, &st);
 
-    FILE *fp = fopen(bt_path, "rb");
+    FILE *fp = fopen(bt_path, "rbe");
     if (!fp) return;
     char buf[2048];
     size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
@@ -414,7 +426,9 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
                         UsbHotplugEvent *out_event) {
     if (out_event) *out_event = USB_HOTPLUG_NONE;
 
-    unsigned int iv = screen_off ? (g_usblink_state.connected ? 1500u : 10000u) : 2000u;
+    unsigned int iv = screen_off
+                    ? ((g_usblink_state.connected || g_usblink_state.bt_connected) ? 1500u : 10000u)
+                    : 2000u;
     if (!force && g_last_poll_ms != 0 && (now_ms - g_last_poll_ms) < iv) {
         return;
     }
@@ -442,12 +456,25 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
             usbaudio_eq_load_settings_if_changed(force || !g_prev_alive);
         }
     } else {
+        memset(&g_state_stamp, 0, sizeof(g_state_stamp));
         g_usblink_state.connected = 0;
         g_usblink_state.card_index = -1;
         g_usblink_state.card_name[0] = '\0';
+        g_usblink_state.mixer_name[0] = '\0';
         g_usblink_state.num_supported_rates = 0;
         g_usblink_state.dac_fmt_mask = 0u;
         g_usblink_state.max_native_dsd_osr = 0;
+        g_usblink_state.sw_vol_fallback = 0;
+        g_usblink_state.eq_plugin_installed = 0;
+        g_usblink_state.asound_hooked = 0;
+        g_usblink_state.eq_enabled = 0;
+        g_usblink_state.builtin_eq_enabled = 0;
+        g_usblink_state.builtin_dmix_eq_hooked = 0;
+        g_usblink_state.hp_plugged = 0;
+        g_usblink_state.hid_connected = 0;
+        g_usblink_state.hid_dev[0] = '\0';
+        g_usblink_state.hid_name[0] = '\0';
+        g_usblink_state.hid_last_key[0] = '\0';
         populate_builtin_defaults();
         if (!g_usblink_state.app_installed &&
             (force || g_last_app_probe_ms == 0 || (now_ms - g_last_app_probe_ms) >= 30000u)) {
@@ -489,9 +516,15 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
     g_prev_connected = g_usblink_state.connected;
     g_prev_card = g_usblink_state.card_index;
     g_prev_hp = g_usblink_state.hp_plugged;
-    g_prev_bt_connected = g_usblink_state.bt_connected;
-    g_prev_bt_rate = g_usblink_state.bt_sample_rate;
-    snprintf(g_prev_bt_codec, sizeof(g_prev_bt_codec), "%s", g_usblink_state.bt_codec);
+    UsbHotplugEvent ev = out_event ? *out_event : USB_HOTPLUG_NONE;
+    if (ev == USB_HOTPLUG_NONE ||
+        ev == USB_HOTPLUG_BT_CONNECTED ||
+        ev == USB_HOTPLUG_BT_DISCONNECTED ||
+        ev == USB_HOTPLUG_BT_CODEC_CHANGED) {
+        g_prev_bt_connected = g_usblink_state.bt_connected;
+        g_prev_bt_rate = g_usblink_state.bt_sample_rate;
+        snprintf(g_prev_bt_codec, sizeof(g_prev_bt_codec), "%s", g_usblink_state.bt_codec);
+    }
 }
 
 int usbaudio_link_app_installed(void) {

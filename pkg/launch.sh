@@ -25,7 +25,15 @@ for LF in app.log audio.log dl.log; do
     fi
 done
 
-if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
+vibe_running() {
+    [ -f "$PIDF" ] || return 1
+    _pid=$(cat "$PIDF" 2>/dev/null)
+    case "$_pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$_pid" 2>/dev/null || return 1
+    tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -q "vibe"
+}
+
+if vibe_running && [ -p "$CTL" ]; then
     # Already playing in the background: bring its UI back.
     touch "$UIF"
     echo show > "$CTL"
@@ -56,7 +64,7 @@ rm -f "$UIF"
 
 # Crash / exit hardware recovery fallback (only when ./vibe is no longer running)
 ALIVE=0
-if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
+if vibe_running; then
     ALIVE=1
 fi
 if [ "$ALIVE" -eq 0 ]; then
@@ -76,9 +84,6 @@ if [ "$ALIVE" -eq 0 ]; then
             sleep 0.05 2>/dev/null || true
         fi
         rm -f /tmp/vibe_uv_stock
-        for c in 1 2 3; do
-            echo 1 > "/sys/devices/system/cpu/cpu$c/online" 2>/dev/null || true
-        done
         echo ondemand > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
         echo 408000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
         echo 2000000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true

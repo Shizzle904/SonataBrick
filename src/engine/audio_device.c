@@ -75,12 +75,6 @@ void device_plan_audio(int src_rate, const EngineAudioConfig *cfg, OsPlan *out_p
     }
 }
 
-int device_select_target_rate(int src_rate, const EngineAudioConfig *cfg) {
-    OsPlan plan;
-    device_plan_audio(src_rate, cfg, &plan);
-    return plan.target_rate;
-}
-
 /* Serialize AUDIODEV mutation under g_eng.env_mu and restore/unset immediately
  * after SDL_OpenAudioDevice() so process environment stays clean. */
 static SDL_AudioDeviceID open_sdl_with_audiodev(const char *audiodev,
@@ -120,6 +114,64 @@ typedef struct {
     int             hw_bits;
     int             direct_hw;
 } OpenCand;
+
+/* Shared post-open ring/format commit (g_eng.dev_mu held, g_eng.mu NOT held). */
+static int commit_device_state_locked(int new_rate, SDL_AudioFormat fmt, int bpf,
+                                      int hw_bits, int direct_hw,
+                                      unsigned int native_dsd_fmt,
+                                      int period_frames, int need_cb_frames,
+                                      int ring_wake_low, int update_route,
+                                      int use_usb_val, EngineAudioRoute route_val) {
+    if (need_cb_frames < 16384) need_cb_frames = 16384;
+    if (need_cb_frames > g_eng.cb_f32_cap) {
+        float *nb = realloc(g_eng.cb_f32_buf, (size_t)need_cb_frames * (size_t)RING_BPF);
+        if (!nb) return -1;
+        g_eng.cb_f32_buf = nb;
+        g_eng.cb_f32_cap = need_cb_frames;
+    }
+
+    pthread_mutex_lock(&g_eng.mu);
+    if (g_eng.cur_valid && g_eng.out_rate > 0) {
+        double el = g_eng.cur.offset + (double)(g_eng.rd_pos - g_eng.cur.frame) / (double)g_eng.out_rate;
+        if (el < 0.0) el = 0.0;
+        if (g_eng.cur.dur > 0.0 && el > g_eng.cur.dur) el = g_eng.cur.dur;
+        g_eng.cur.offset = el;
+        g_eng.cur.frame = 0;
+    }
+    /* Clear stale DoP / oversampling flags on every device reopen so callback never emits
+     * bogus DoP idle markers onto a freshly opened PCM stream (prevents DAC mute/lockup). */
+    g_eng.cur.is_dop = 0;
+    g_eng.cur.is_native_dsd = 0;
+    g_eng.cur.native_dsd_fmt = 0u;
+    g_eng.cur.os_out_mode = OS_OUT_OFF;
+    g_eng.cur.os_filter = OS_FLT_SOXR_LIN;
+    g_eng.cur.os_factor = 1;
+    __atomic_store_n(&g_eng.out_rate, new_rate, __ATOMIC_RELEASE);
+    g_eng.out_format = fmt;
+    g_eng.out_bytes_per_frame = bpf;
+    g_eng.out_hw_bits = hw_bits;
+    g_eng.out_direct_hw = direct_hw;
+    g_eng.out_native_dsd_fmt = native_dsd_fmt;
+    g_eng.ring_cap_frames = RING_CAP_FRAMES;
+    g_eng.ring_wake_low = ring_wake_low;
+    if (period_frames > 0) g_eng.period_frames = period_frames;
+    if (update_route) {
+        g_eng.audio_cfg.use_usb = use_usb_val;
+        g_eng.audio_cfg.out_route = route_val;
+    }
+    g_eng.rd_pos = g_eng.wr_pos = 0;
+    g_eng.nmarks = 0;
+    g_eng.cb_time_us = 0;
+    g_eng.cb_rd = 0;
+    g_eng.dbg_grace = 12;
+    pthread_mutex_unlock(&g_eng.mu);
+
+    dsp_reset_state();
+    if (native_dsd_fmt == 0u) {
+        dsp_eq_rebuild_for_rate(new_rate);
+    }
+    return 0;
+}
 
 /* g_eng.dev_mu MUST be held; g_eng.mu MUST NOT be held */
 int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
@@ -162,47 +214,11 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
         if (dsd) {
             int bpf = os_alsa_dsd_bytes_per_frame(dsd);
             int new_rate = os_alsa_dsd_rate(dsd);
-            int need_cb_frames = 16384;
-            if (need_cb_frames > g_eng.cb_f32_cap) {
-                float *nb = realloc(g_eng.cb_f32_buf, (size_t)need_cb_frames * (size_t)RING_BPF);
-                if (!nb) {
-                    os_alsa_dsd_close(dsd);
-                    return -1;
-                }
-                g_eng.cb_f32_buf = nb;
-                g_eng.cb_f32_cap = need_cb_frames;
+            if (commit_device_state_locked(new_rate, AUDIO_S32SYS, bpf, 1, 1, native_dsd_fmt,
+                                           4096, 16384, RING_CAP_FRAMES * 3 / 4, 0, 0, ENGINE_ROUTE_USB) < 0) {
+                os_alsa_dsd_close(dsd);
+                return -1;
             }
-            pthread_mutex_lock(&g_eng.mu);
-            if (g_eng.cur_valid && g_eng.out_rate > 0) {
-                double el = g_eng.cur.offset + (double)(g_eng.rd_pos - g_eng.cur.frame) / (double)g_eng.out_rate;
-                if (el < 0.0) el = 0.0;
-                if (g_eng.cur.dur > 0.0 && el > g_eng.cur.dur) el = g_eng.cur.dur;
-                g_eng.cur.offset = el;
-                g_eng.cur.frame = 0;
-            }
-            g_eng.cur.is_dop = 0;
-            g_eng.cur.is_native_dsd = 0;
-            g_eng.cur.native_dsd_fmt = 0u;
-            g_eng.cur.os_out_mode = OS_OUT_OFF;
-            g_eng.cur.os_filter = OS_FLT_SOXR_LIN;
-            g_eng.cur.os_factor = 1;
-            __atomic_store_n(&g_eng.out_rate, new_rate, __ATOMIC_RELEASE);
-            g_eng.out_format = AUDIO_S32SYS;
-            g_eng.out_bytes_per_frame = bpf;
-            g_eng.out_hw_bits = 1;
-            g_eng.out_direct_hw = 1;
-            g_eng.out_native_dsd_fmt = native_dsd_fmt;
-            g_eng.ring_cap_frames = RING_CAP_FRAMES;
-            g_eng.ring_wake_low = RING_CAP_FRAMES * 3 / 4;
-            g_eng.period_frames = 4096;
-            g_eng.rd_pos = g_eng.wr_pos = 0;
-            g_eng.nmarks = 0;
-            g_eng.cb_time_us = 0;
-            g_eng.cb_rd = 0;
-            g_eng.dbg_grace = 12;
-            pthread_mutex_unlock(&g_eng.mu);
-
-            dsp_reset_state();
             g_eng.dsd_dev = dsd;
             os_alsa_dsd_pause(g_eng.dsd_dev, start_paused ? 1 : 0);
             snprintf(g_eng.audio_info, sizeof(g_eng.audio_info),
@@ -223,7 +239,8 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
         OsAlsaBtDev *bt = NULL;
         for (int attempt = 0; attempt < 2 && !bt; attempt++) {
             if (attempt > 0) usleep(40000);
-            bt = os_alsa_bt_open(rate, want_24, engine_audio_cb, NULL);
+            /* Pass non-NULL userdata marker so engine_audio_cb keeps BT thread SCHED_OTHER */
+            bt = os_alsa_bt_open(rate, want_24, engine_audio_cb, (void *)(uintptr_t)1);
         }
         if (bt) {
             int bpf = os_alsa_bt_bytes_per_frame(bt);
@@ -231,64 +248,27 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
             int bt_bits = os_alsa_bt_hw_bits(bt);
             int per_frames = os_alsa_bt_period_frames(bt);
             SDL_AudioFormat bt_fmt = (bt_bits >= 24) ? AUDIO_S32SYS : AUDIO_S16SYS;
-            int need_cb_frames = (per_frames > 16384) ? per_frames : 16384;
-            if (need_cb_frames > g_eng.cb_f32_cap) {
-                float *nb = realloc(g_eng.cb_f32_buf, (size_t)need_cb_frames * (size_t)RING_BPF);
-                if (!nb) {
-                    os_alsa_bt_close(bt);
-                    return -1;
-                }
-                g_eng.cb_f32_buf = nb;
-                g_eng.cb_f32_cap = need_cb_frames;
+            if (commit_device_state_locked(new_rate, bt_fmt, bpf, bt_bits, 0, 0u,
+                                           per_frames, per_frames, RING_CAP_FRAMES / 2,
+                                           1, 0, ENGINE_ROUTE_BT) < 0) {
+                os_alsa_bt_close(bt);
+                return -1;
             }
-            pthread_mutex_lock(&g_eng.mu);
-            if (g_eng.cur_valid && g_eng.out_rate > 0) {
-                double el = g_eng.cur.offset + (double)(g_eng.rd_pos - g_eng.cur.frame) / (double)g_eng.out_rate;
-                if (el < 0.0) el = 0.0;
-                if (g_eng.cur.dur > 0.0 && el > g_eng.cur.dur) el = g_eng.cur.dur;
-                g_eng.cur.offset = el;
-                g_eng.cur.frame = 0;
-            }
-            g_eng.cur.is_dop = 0;
-            g_eng.cur.is_native_dsd = 0;
-            g_eng.cur.native_dsd_fmt = 0u;
-            g_eng.cur.os_out_mode = OS_OUT_OFF;
-            g_eng.cur.os_filter = OS_FLT_SOXR_LIN;
-            g_eng.cur.os_factor = 1;
-            __atomic_store_n(&g_eng.out_rate, new_rate, __ATOMIC_RELEASE);
-            g_eng.out_format = bt_fmt;
-            g_eng.out_bytes_per_frame = bpf;
-            g_eng.out_hw_bits = bt_bits;
-            g_eng.out_direct_hw = 0;
-            g_eng.out_native_dsd_fmt = 0u;
-            g_eng.ring_cap_frames = RING_CAP_FRAMES;
-            g_eng.ring_wake_low = RING_CAP_FRAMES / 2;
-            g_eng.period_frames = per_frames;
-            g_eng.audio_cfg.use_usb = 0;
-            g_eng.audio_cfg.out_route = ENGINE_ROUTE_BT;
-            g_eng.rd_pos = g_eng.wr_pos = 0;
-            g_eng.nmarks = 0;
-            g_eng.cb_time_us = 0;
-            g_eng.cb_rd = 0;
-            g_eng.dbg_grace = 12;
-            pthread_mutex_unlock(&g_eng.mu);
-
-            dsp_reset_state();
-            dsp_eq_rebuild_for_rate(new_rate);
-
-            g_eng.bt_dev = bt;
-            os_alsa_bt_pause(g_eng.bt_dev, start_paused ? 1 : 0);
+            /* Format audio_info before unpausing BT writer thread so dev_name read is race-free */
             snprintf(g_eng.audio_info, sizeof(g_eng.audio_info),
                      "ALSA BT Direct dev=%s route=%d freq=%d period=%d fmt=%s hw_bits=%d(%s)",
                      os_alsa_bt_dev_name(bt), (int)ENGINE_ROUTE_BT, new_rate, per_frames,
                      (bt_bits >= 24) ? "S32_LE" : "S16_LE", bt_bits,
                      cfg->bt_codec[0] ? cfg->bt_codec : "BT");
+            g_eng.bt_dev = bt;
+            os_alsa_bt_pause(g_eng.bt_dev, start_paused ? 1 : 0);
             fprintf(stderr, "[AUDIO] %s (paused=%d)\n", g_eng.audio_info, start_paused ? 1 : 0);
             return 0;
         }
         fprintf(stderr, "[AUDIO] WARN: Direct ALSA BT open failed at rate=%d, falling back to default\n", rate);
         use_bt = 0;
         use_direct = 0;
+        rate = DEFAULT_OUT_RATE;
     }
     /* Keep ~92 ms per ALSA period (~185 ms total 2-period buffer) across ALL sample rates
      * so high-rate USB oversampling (176.4-384 kHz) has the same XRUN immunity as 44.1 kHz. */
@@ -326,17 +306,6 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
             cands[ncands++] = (OpenCand){ dev_hw, AUDIO_S16SYS, SDL_AUDIO_ALLOW_FORMAT_CHANGE, 16, 1 };
             cands[ncands++] = (OpenCand){ dev_plug, AUDIO_S16SYS, 0, 16, 0 };
         }
-    } else if (use_bt) {
-        /* Bluetooth HD Audio via BlueALSA (LDAC 96k/24b, aptX-HD 48k/24b, aptX/AAC/SBC-XQ 16b).
-         * Try direct "bluealsa" first, then "plug:bluealsa" so S32_LE cleanly adapts to S24_3LE
-         * (aptX-HD / LDAC) without ever downgrading to 16-bit or falling back to speaker. */
-        int bt_bits = (cfg->bt_hw_bits >= 24) ? 24 : 16;
-        if (cfg->hi_res_32bit && bt_bits >= 24) {
-            cands[ncands++] = (OpenCand){ "bluealsa", AUDIO_S32SYS, 0, 24, 0 };
-            cands[ncands++] = (OpenCand){ "plug:bluealsa", AUDIO_S32SYS, 0, 24, 0 };
-        }
-        cands[ncands++] = (OpenCand){ "bluealsa", AUDIO_S16SYS, 0, 16, 0 };
-        cands[ncands++] = (OpenCand){ "plug:bluealsa", AUDIO_S16SYS, 0, 16, 0 };
     } else if (use_builtin_direct) {
         /* Route A: Built-in audiocodec exclusive lossless path (S24_LE via plughw -> usbeq -> hw) */
         snprintf(dev_hw, sizeof(dev_hw), "hw:%d,0", cfg->card_index);
@@ -391,7 +360,7 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
 
     if (!opened && use_direct) {
         fprintf(stderr, "[AUDIO] WARN: %s card %d open failed at rate=%d, falling back to default (PlaybackDmix)\n",
-                use_usb ? "USB" : (use_bt ? "BT(bluealsa)" : "Built-in"), cfg->card_index, rate);
+                use_usb ? "USB" : "Built-in", cfg->card_index, rate);
         used_dev = "default";
         hw_bits = 16;
         direct_hw = 0;
@@ -404,7 +373,6 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
         want.callback = engine_audio_cb;
         opened = open_sdl_with_audiodev(NULL, &want, &have, 0);
         use_usb = 0;
-        use_bt = 0;
         use_builtin_direct = 0;
         use_direct = 0;
     }
@@ -413,70 +381,29 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
 
     /* Verify true kernel ALSA hw_params bit depth for USB DACs & Built-in exclusive direct */
     char real_hw_fmt[32] = "";
-    if (use_direct && !use_bt) {
+    if (use_direct) {
         int real_bits = probe_procfs_hw_bits(cfg->card_index, real_hw_fmt, sizeof(real_hw_fmt));
         if (real_bits > 0) hw_bits = real_bits;
-    } else if (use_bt) {
-        snprintf(real_hw_fmt, sizeof(real_hw_fmt), "%s", cfg->bt_codec[0] ? cfg->bt_codec : "BT");
     }
 
     int bpf = (have.format == AUDIO_F32SYS || have.format == AUDIO_S32SYS) ? 8 : 4;
     int new_rate = have.freq > 0 ? have.freq : DEFAULT_OUT_RATE;
-    int need_cb_frames = (have.samples > 16384) ? (int)have.samples : 16384;
-    if (need_cb_frames > g_eng.cb_f32_cap) {
-        float *nb = realloc(g_eng.cb_f32_buf, (size_t)need_cb_frames * (size_t)RING_BPF);
-        if (!nb) {
-            SDL_CloseAudioDevice(opened);
-            return -1;
-        }
-        g_eng.cb_f32_buf = nb;
-        g_eng.cb_f32_cap = need_cb_frames;
+    EngineAudioRoute eff_route = use_usb ? ENGINE_ROUTE_USB
+                             : (use_builtin_direct ? ENGINE_ROUTE_BUILTIN_DIRECT : ENGINE_ROUTE_DMIX);
+    int wake_low = (new_rate >= 176400) ? (RING_CAP_FRAMES * 3 / 4) : (RING_CAP_FRAMES / 2);
+    if (commit_device_state_locked(new_rate, have.format, bpf, hw_bits, direct_hw, 0u,
+                                   (int)have.samples, (int)have.samples, wake_low,
+                                   1, use_usb ? 1 : 0, eff_route) < 0) {
+        SDL_CloseAudioDevice(opened);
+        return -1;
     }
-
-    pthread_mutex_lock(&g_eng.mu);
-    if (g_eng.cur_valid && g_eng.out_rate > 0) {
-        double el = g_eng.cur.offset + (double)(g_eng.rd_pos - g_eng.cur.frame) / (double)g_eng.out_rate;
-        if (el < 0.0) el = 0.0;
-        if (g_eng.cur.dur > 0.0 && el > g_eng.cur.dur) el = g_eng.cur.dur;
-        g_eng.cur.offset = el;
-        g_eng.cur.frame = 0;
-    }
-    /* Clear stale DoP / oversampling flags on every device reopen so callback never emits
-     * bogus DoP idle markers onto a freshly opened PCM stream (prevents DAC mute/lockup). */
-    g_eng.cur.is_dop = 0;
-    g_eng.cur.is_native_dsd = 0;
-    g_eng.cur.native_dsd_fmt = 0u;
-    g_eng.cur.os_out_mode = OS_OUT_OFF;
-    g_eng.cur.os_filter = OS_FLT_SOXR_LIN;
-    g_eng.cur.os_factor = 1;
-    __atomic_store_n(&g_eng.out_rate, new_rate, __ATOMIC_RELEASE);
-    g_eng.out_format = have.format;
-    g_eng.out_bytes_per_frame = bpf;
-    g_eng.out_hw_bits = hw_bits;
-    g_eng.out_direct_hw = direct_hw;
-    g_eng.out_native_dsd_fmt = 0u;
-    g_eng.ring_cap_frames = RING_CAP_FRAMES;
-    g_eng.ring_wake_low = (new_rate >= 176400) ? (RING_CAP_FRAMES * 3 / 4) : (RING_CAP_FRAMES / 2);
-    if (have.samples > 0) g_eng.period_frames = have.samples;
-    if (!use_usb) g_eng.audio_cfg.use_usb = 0;
-    if (!use_direct) g_eng.audio_cfg.out_route = ENGINE_ROUTE_DMIX;
-    else g_eng.audio_cfg.out_route = use_usb ? ENGINE_ROUTE_USB : (use_bt ? ENGINE_ROUTE_BT : ENGINE_ROUTE_BUILTIN_DIRECT);
-    g_eng.rd_pos = g_eng.wr_pos = 0;
-    g_eng.nmarks = 0;
-    g_eng.cb_time_us = 0;
-    g_eng.cb_rd = 0;
-    g_eng.dbg_grace = 12;
-    pthread_mutex_unlock(&g_eng.mu);
-
-    dsp_reset_state();
-    dsp_eq_rebuild_for_rate(new_rate);
 
     g_eng.dev = opened;
     SDL_PauseAudioDevice(g_eng.dev, start_paused ? 1 : 0);
     snprintf(g_eng.audio_info, sizeof(g_eng.audio_info),
              "SDL driver=%s dev=%s route=%d direct=%d usb=%d freq=%d samples=%d ch=%d fmt=0x%x hw_bits=%d(%s)",
              SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
-             used_dev, (int)(use_usb ? ENGINE_ROUTE_USB : (use_bt ? ENGINE_ROUTE_BT : (use_builtin_direct ? ENGINE_ROUTE_BUILTIN_DIRECT : ENGINE_ROUTE_DMIX))),
+             used_dev, (int)eff_route,
              direct_hw, use_usb, have.freq, have.samples, have.channels,
              (unsigned)have.format, hw_bits, real_hw_fmt[0] ? real_hw_fmt : "?");
     fprintf(stderr, "[AUDIO] %s (paused=%d)\n", g_eng.audio_info, start_paused ? 1 : 0);
@@ -512,8 +439,12 @@ void engine_reconfigure_audio(const EngineAudioConfig *cfg, int force_pause) {
 
     /* Keep newly opened audio device paused until audio_reopening clears and playback resumes */
     pthread_mutex_lock(&g_eng.dev_mu);
-    device_open_audio_locked(&local_cfg, plan.target_rate, plan.native_dsd_fmt, 1);
+    int open_rc = device_open_audio_locked(&local_cfg, plan.target_rate, plan.native_dsd_fmt, 1);
     pthread_mutex_unlock(&g_eng.dev_mu);
+    if (open_rc < 0) {
+        fprintf(stderr, "[AUDIO] ERROR: audio reconfigure failed to open output device\n");
+        want_pause = 1;
+    }
 
     double resume_seek = sn_before.elapsed;
     if (resume_seek < 0.0) resume_seek = 0.0;

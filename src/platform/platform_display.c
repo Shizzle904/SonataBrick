@@ -125,12 +125,6 @@ void platform_set_dim_opts(int dim_bl, int overlay_alpha, int led_dim_pct) {
     if (led_dim_pct >= 5 && led_dim_pct <= 40) led_dim_scale = led_dim_pct;
 }
 
-int platform_disp_get_brightness(void) {
-    int v = screen_ioctl ? disp_get_brightness() : -1;
-    if (v >= 0 && v <= 255) return v;
-    return bl_read();
-}
-
 void platform_disp_set_brightness(int v) {
     if (v < 0) v = 0;
     if (v > 255) v = 255;

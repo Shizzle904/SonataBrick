@@ -102,7 +102,7 @@ void dsp_clear_vu(void) {
 static void eq_rebuild_for_rate_locked(int rate) {
     if (rate < 8000) rate = DEFAULT_OUT_RATE;
     int cur = __atomic_load_n(&eq_pub_idx, __ATOMIC_RELAXED);
-    int busy = __atomic_load_n(&eq_cb_idx, __ATOMIC_ACQUIRE);
+    int busy = __atomic_load_n(&eq_cb_idx, __ATOMIC_SEQ_CST);
     int next = 0;
     while (next == cur || next == busy) next++;
 
@@ -160,7 +160,7 @@ static void eq_rebuild_for_rate_locked(int rate) {
         if (max_db > 18.0) max_db = 18.0;
     }
     e->pre = pow(10.0, -max_db / 20.0);
-    __atomic_store_n(&eq_pub_idx, next, __ATOMIC_RELEASE);
+    __atomic_store_n(&eq_pub_idx, next, __ATOMIC_SEQ_CST);
 }
 
 void dsp_eq_rebuild_for_rate(int rate) {
@@ -430,12 +430,12 @@ void dsp_process_block(const float *in_f32, uint8_t *out_stream, int frames,
     if (target_gain < 0.0f) target_gain = 0.0f;
     if (target_gain > 4.0f) target_gain = 4.0f;
 
-    /* Acquire active EQ parameter slot from 3-slot triple buffer */
-    int idx = __atomic_load_n(&eq_pub_idx, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&eq_cb_idx, idx, __ATOMIC_RELEASE);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    idx = __atomic_load_n(&eq_pub_idx, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&eq_cb_idx, idx, __ATOMIC_RELEASE);
+    /* Acquire active EQ parameter slot from 3-slot triple buffer (guaranteed collision-free) */
+    int idx;
+    do {
+        idx = __atomic_load_n(&eq_pub_idx, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&eq_cb_idx, idx, __ATOMIC_SEQ_CST);
+    } while (idx != __atomic_load_n(&eq_pub_idx, __ATOMIC_SEQ_CST));
     const EqSet *e = &eq_sets[idx];
 
     int bypass = __atomic_load_n(&eq_bypass, __ATOMIC_RELAXED);

@@ -109,7 +109,8 @@ int engine_peek(int16_t *out, int frames) {
     float raw[1024 * 2];
 
     pthread_mutex_lock(&g_eng.mu);
-    if (!g_eng.ring_buf || g_eng.audio_reopening || (g_eng.cur_valid && g_eng.cur.is_dop)) {
+    if (!g_eng.ring_buf || g_eng.audio_reopening || g_eng.out_native_dsd_fmt != 0u ||
+        (g_eng.cur_valid && (g_eng.cur.is_dop || g_eng.cur.is_native_dsd))) {
         pthread_mutex_unlock(&g_eng.mu);
         return 0;
     }

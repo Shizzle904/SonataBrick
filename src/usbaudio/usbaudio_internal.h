@@ -133,7 +133,6 @@ static inline int usblink_write_file_atomic(const char *path, const char *data) 
 }
 
 /* usbaudio_procfs.c */
-void usbaudio_procfs_parse_rates(int card_idx, int *out_rates, int *out_n, int max_rates);
 void usbaudio_procfs_query_caps(int card_idx, int *out_rates, int *out_n, int max_rates,
                                 unsigned int *out_fmt_mask, int *out_max_native_dsd_osr);
 
