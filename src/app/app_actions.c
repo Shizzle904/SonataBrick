@@ -54,7 +54,8 @@ void set_bluealsa_bg_yield(int enable) {
 
 void enter_bg(void) {
     menu_open = 0;
-    bg = 1;
+    __atomic_store_n(&bg, 1, __ATOMIC_RELEASE);
+    input_reset_state();
     if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
     /* Release exclusive built-in audiocodec lock BEFORE MainUI restarts so desktop/games keep audio.
      * For Bluetooth background playback, switch pcm.bluealsa in-place to type null so MainUI opens
@@ -73,9 +74,18 @@ void enter_bg(void) {
 }
 
 void leave_bg(void) {
-    if (!bg) return;
-    if (gfx_init() < 0) { gfx_shutdown(); return; }
-    bg = 0;
+    if (!__atomic_load_n(&bg, __ATOMIC_ACQUIRE)) return;
+    if (gfx_init() < 0) {
+        gfx_shutdown();
+        usleep(80000);
+        if (gfx_init() < 0) {
+            gfx_shutdown();
+            unlink(UI_PATH);               /* never strand launch.sh waiting on a black screen */
+            return;
+        }
+    }
+    input_reset_state();
+    __atomic_store_n(&bg, 0, __ATOMIC_RELEASE);
     dirty = 1;
     menu_open = 0;
     platform_enter_foreground();
@@ -506,6 +516,11 @@ void apply_usb_audio_route(int force_pause) {
         cfg.card_index = -1;
     }
     engine_reconfigure_audio(&cfg, force_pause);
+    if (__atomic_load_n(&bg, __ATOMIC_ACQUIRE)) {
+        EngineAudioInfo post_info;
+        engine_get_audio_info(&post_info);
+        set_bluealsa_bg_yield(post_info.out_route == ENGINE_ROUTE_BT ? 1 : 0);
+    }
     sync_builtin_eq_bypass();
     sync_bt_master_gain();
 }

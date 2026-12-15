@@ -10,9 +10,21 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
-/* ---------- hold-to-repeat for the d-pad ---------- */
+/* ---------- hold-to-repeat for the d-pad & joystick edge trackers ---------- */
 static int    held[4];
 static Uint32 nextfire[4];
+static int    hat_prev = 0;
+static int    ax_prev[2] = { 0, 0 };
+static int    trig[2] = { 0, 0 };
+
+void input_reset_state(void) {
+    memset(held, 0, sizeof(held));
+    memset(nextfire, 0, sizeof(nextfire));
+    hat_prev = 0;
+    ax_prev[0] = ax_prev[1] = 0;
+    trig[0] = trig[1] = 0;
+    SDL_FlushEvents(SDL_JOYAXISMOTION, SDL_JOYDEVICEREMOVED);
+}
 
 static void dir_press(int d) {
     if (!held[d]) {
@@ -31,6 +43,7 @@ int any_held(void) {
 }
 
 void input_poll_repeat(Uint32 now) {
+    if (__atomic_load_n(&bg, __ATOMIC_ACQUIRE)) return;
     for (int d = 0; d < 4; d++) {
         if (held[d] && !platform_is_screen_off() && !platform_is_dim_mode() && now >= nextfire[d]) {
             nextfire[d] = now + 70;
@@ -112,10 +125,9 @@ void handle_cmd(const char *s) {
 }
 
 void process_event(const SDL_Event *e) {
-    static int hat_prev, ax_prev[2], trig[2];
     if (e->type == SDL_QUIT) { want_quit = 1; return; }
     if (e->type == ev_base) { handle_cmd_code(e->user.code); return; }
-    if (bg) return;
+    if (__atomic_load_n(&bg, __ATOMIC_ACQUIRE)) return;
     last_input = SDL_GetTicks();
     if (dbg) {
         FILE *f = fopen("input.log", "a");
@@ -292,57 +304,85 @@ static void fire_hotkey(int action) {
 
 static void *hotkey_main(void *a) {
     (void)a;
-    int fd = open("/dev/input/js0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return NULL;
+    int fd = -1;
     unsigned down = 0;
-    /* D-pad hat state, decoded from js0 axes 6/7 (ABS_HAT0X/ABS_HAT0Y). Seeded to the
-     * centred value so the first SDL_JOYHATMOTION we push is a clean neutral->press edge. */
+    /* D-pad hat state, decoded from js0 axes 6/7 (ABS_HAT0X/ABS_HAT0Y). */
     int hat_x = 0, hat_y = 0;
-    int hat_val = -1;
+    int hat_val = 0;
     while (!bg_thr_quit) {
+        if (fd < 0) {
+            fd = open("/dev/input/js0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) {
+                usleep(200000);
+                continue;
+            }
+            down = 0;
+            hat_x = hat_y = hat_val = 0;
+        }
         struct pollfd p = { fd, POLLIN, 0 };
-        if (poll(&p, 1, 50) > 0) {
+        int pr = poll(&p, 1, 50);
+        if (pr > 0) {
+            if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                close(fd);
+                fd = -1;
+                down = 0;
+                hat_x = hat_y = hat_val = 0;
+                for (int k = 0; k < HK_N; k++) hks[k].armed = hks[k].fired = 0;
+                usleep(100000);
+                continue;
+            }
             struct jsev e;
-            while (!bg_thr_quit && read(fd, &e, sizeof e) == (ssize_t)sizeof e) {
-                const uint8_t et = e.type & 0x7f;                 /* strip JS_EVENT_INIT flag */
+            while (!bg_thr_quit) {
+                ssize_t nr = read(fd, &e, sizeof e);
+                if (nr < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    close(fd);
+                    fd = -1;
+                    down = 0;
+                    hat_x = hat_y = hat_val = 0;
+                    for (int k = 0; k < HK_N; k++) hks[k].armed = hks[k].fired = 0;
+                    usleep(100000);
+                    break;
+                }
+                if (nr != (ssize_t)sizeof e) break;
+
+                const int is_init = (e.type & 0x80) != 0;         /* JS_EVENT_INIT synthetic snapshot */
+                const uint8_t et = e.type & 0x7f;
+                const int is_bg = __atomic_load_n(&bg, __ATOMIC_ACQUIRE);
+
                 if (et == 1) {                                    /* ---- button ---- */
-                    if (dbg) {
+                    if (dbg && !is_init) {
                         FILE *f = fopen("input.log", "a");
                         if (f) { fprintf(f, "js button=%d value=%d\n", e.number, e.value); fclose(f); }
                     }
+                    int sdl_btn = e.number;
                     for (int i = BT_A; i < BT_COUNT; i++) {
                         if (jsmap[i] == e.number) {
                             if (e.value) down |= 1u << i; else down &= ~(1u << i);
+                            if (jmap[i] >= 0) sdl_btn = jmap[i];
                         }
                     }
-                    if (!bg) {
+                    if (!is_init && !is_bg) {
                         SDL_Event sev; SDL_zero(sev);
                         sev.type = e.value ? SDL_JOYBUTTONDOWN : SDL_JOYBUTTONUP;
                         sev.jbutton.which = 0;
-                        sev.jbutton.button = e.number;
+                        sev.jbutton.button = (Uint8)sdl_btn;
                         sev.jbutton.state = e.value ? 1 : 0;
                         SDL_PushEvent(&sev);
                     }
                 } else if (et == 2) {                             /* ---- axis ---- */
-                    if (!bg) {
-                        SDL_Event sev; SDL_zero(sev);
-                        sev.type = SDL_JOYAXISMOTION;
-                        sev.jaxis.which = 0;
-                        sev.jaxis.axis = e.number;
-                        sev.jaxis.value = e.value;
-                        SDL_PushEvent(&sev);
-                    }
-                    /* js0 maps ABS_HAT0X->axis 6 and ABS_HAT0Y->axis 7 (-1/0/+1). Combine
-                     * them into one SDL_JOYHATMOTION so process_event() sees a real hat. */
-                    if (e.number == 6) hat_x = e.value;
-                    else if (e.number == 7) hat_y = e.value;
                     if (e.number == 6 || e.number == 7) {
+                        /* js0 maps ABS_HAT0X->axis 6 and ABS_HAT0Y->axis 7. Combine into one
+                         * SDL_JOYHATMOTION so process_event() sees a real hat (skip redundant axis). */
+                        if (e.number == 6) hat_x = e.value;
+                        else               hat_y = e.value;
                         int hv = 0;
                         if (hat_x < 0) hv |= SDL_HAT_LEFT; else if (hat_x > 0) hv |= SDL_HAT_RIGHT;
                         if (hat_y < 0) hv |= SDL_HAT_UP;   else if (hat_y > 0) hv |= SDL_HAT_DOWN;
                         if (hv != hat_val) {
                             hat_val = hv;
-                            if (!bg) {
+                            if (!is_init && !is_bg) {
                                 SDL_Event sev; SDL_zero(sev);
                                 sev.type = SDL_JOYHATMOTION;
                                 sev.jhat.which = 0;
@@ -351,29 +391,44 @@ static void *hotkey_main(void *a) {
                                 SDL_PushEvent(&sev);
                             }
                         }
+                    } else if (!is_init && !is_bg) {
+                        SDL_Event sev; SDL_zero(sev);
+                        sev.type = SDL_JOYAXISMOTION;
+                        sev.jaxis.which = 0;
+                        sev.jaxis.axis = e.number;
+                        sev.jaxis.value = e.value;
+                        SDL_PushEvent(&sev);
                     }
                 }
-                for (int k = 0; k < HK_N; k++) {
-                    Hotkey *h = &hks[k];
-                    if (h->mask && down == h->mask) {
-                        if (!h->armed) {
-                            h->armed = 1; h->fired = 0; h->t0 = SDL_GetTicks();
-                            if (h->hold == 0) { h->fired = 1; fire_hotkey(k); }
-                        }
-                    } else h->armed = h->fired = 0;
+                if (!is_init && is_bg) {
+                    for (int k = 0; k < HK_N; k++) {
+                        Hotkey *h = &hks[k];
+                        if (h->mask && down == h->mask) {
+                            if (!h->armed) {
+                                h->armed = 1; h->fired = 0; h->t0 = SDL_GetTicks();
+                                if (h->hold == 0) { h->fired = 1; fire_hotkey(k); }
+                            }
+                        } else h->armed = h->fired = 0;
+                    }
+                } else if (!is_bg) {
+                    for (int k = 0; k < HK_N; k++) hks[k].armed = hks[k].fired = 0;
                 }
             }
         }
         if (bg_thr_quit) break;
-        for (int k = 0; k < HK_N; k++) {                                 /* long-press hotkeys */
-            Hotkey *h = &hks[k];
-            if (h->armed && !h->fired && h->hold > 0 && SDL_GetTicks() - h->t0 >= (Uint32)h->hold) {
-                h->fired = 1;
-                fire_hotkey(k);
+        if (__atomic_load_n(&bg, __ATOMIC_ACQUIRE)) {
+            for (int k = 0; k < HK_N; k++) {                             /* long-press hotkeys */
+                Hotkey *h = &hks[k];
+                if (h->armed && !h->fired && h->hold > 0 && SDL_GetTicks() - h->t0 >= (Uint32)h->hold) {
+                    h->fired = 1;
+                    fire_hotkey(k);
+                }
             }
+        } else {
+            for (int k = 0; k < HK_N; k++) hks[k].armed = hks[k].fired = 0;
         }
     }
-    close(fd);
+    if (fd >= 0) close(fd);
     return NULL;
 }
 

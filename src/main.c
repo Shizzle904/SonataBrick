@@ -263,20 +263,17 @@ int main(int argc, char **argv) {
                 UsbLinkState st;
                 usbaudio_link_get_state(&st);
                 char msg[120];
-                snprintf(msg, sizeof(msg),
-                         (uev == USB_HOTPLUG_BT_CONNECTED)
-                             ? TR("已切换蓝牙音频: %s (%s %dk)", "Bluetooth: %s (%s %dk)")
-                             : TR("蓝牙编码切换: %s (%dk)", "BT Codec: %s (%dk)"),
-                         (uev == USB_HOTPLUG_BT_CONNECTED)
-                             ? (st.bt_dev_name[0] ? st.bt_dev_name : "Bluetooth")
-                             : (st.bt_codec[0] ? st.bt_codec : "A2DP"),
-                         (uev == USB_HOTPLUG_BT_CONNECTED)
-                             ? (st.bt_codec[0] ? st.bt_codec : "A2DP")
-                             : "",
-                         st.bt_sample_rate / 1000);
-                if (uev == USB_HOTPLUG_BT_CODEC_CHANGED) {
-                    snprintf(msg, sizeof(msg), TR("蓝牙编码切换: %s %d kHz", "BT Codec: %s %d kHz"),
-                             st.bt_codec[0] ? st.bt_codec : "A2DP", st.bt_sample_rate / 1000);
+                if (uev == USB_HOTPLUG_BT_CONNECTED) {
+                    snprintf(msg, sizeof(msg),
+                             TR("已切换蓝牙音频: %s (%s %dk)", "Bluetooth: %s (%s %dk)"),
+                             st.bt_dev_name[0] ? st.bt_dev_name : "Bluetooth",
+                             st.bt_codec[0] ? st.bt_codec : "A2DP",
+                             st.bt_sample_rate / 1000);
+                } else {
+                    snprintf(msg, sizeof(msg),
+                             TR("蓝牙编码切换: %s %d kHz", "BT Codec: %s %d kHz"),
+                             st.bt_codec[0] ? st.bt_codec : "A2DP",
+                             st.bt_sample_rate / 1000);
                 }
                 ui_toast(msg);
                 dirty = 1;

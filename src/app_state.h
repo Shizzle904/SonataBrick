@@ -311,6 +311,7 @@ void led_tick(void);
 void input_threads_start(void);
 void input_threads_stop(void);
 int  any_held(void);
+void input_reset_state(void);
 void input_poll_repeat(Uint32 now);
 void handle_cmd(const char *s);
 void process_event(const SDL_Event *e);
