@@ -31,15 +31,40 @@ void screen_off_enter(void) {
     platform_screen_off(ren);
 }
 
+/* In-place swap of bind-mounted /tmp/btaudio_rt/20-bluealsa.conf (MUST preserve inode!).
+ * enable=1: pcm.bluealsa -> type null while SonataBrick streams LDAC on pcm.bluealsa_direct,
+ *           so MainUI never deadlocks/crash-loops opening pcm.bluealsa on return to desktop.
+ * enable=0: restore normal pcm.bluealsa -> bluealsa for MainUI/emulators. */
+void set_bluealsa_bg_yield(int enable) {
+    const char *src = enable ? "/tmp/btaudio_rt/20-bluealsa.bg.conf"
+                             : "/tmp/btaudio_rt/20-bluealsa.normal.conf";
+    const char *dst = "/tmp/btaudio_rt/20-bluealsa.conf";
+    FILE *in = fopen(src, "rb");
+    if (!in) return;
+    char buf[16384];
+    size_t n = fread(buf, 1, sizeof(buf), in);
+    fclose(in);
+    if (n == 0 || n >= sizeof(buf)) return;
+    FILE *out = fopen(dst, "wb");
+    if (!out) return;
+    (void)fwrite(buf, 1, n, out);
+    fflush(out);
+    fclose(out);
+}
+
 void enter_bg(void) {
     menu_open = 0;
     bg = 1;
     if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
-    /* Release exclusive built-in audiocodec lock BEFORE MainUI restarts so desktop/games keep audio */
+    /* Release exclusive built-in audiocodec lock BEFORE MainUI restarts so desktop/games keep audio.
+     * For Bluetooth background playback, switch pcm.bluealsa in-place to type null so MainUI opens
+     * pcm.bluealsa cleanly in 0.1ms while SonataBrick continues streaming LDAC on pcm.bluealsa_direct! */
     EngineAudioInfo ainfo;
     engine_get_audio_info(&ainfo);
     if (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT) {
         apply_usb_audio_route(0);
+    } else if (ainfo.out_route == ENGINE_ROUTE_BT) {
+        set_bluealsa_bg_yield(1);
     }
     platform_leave_foreground();
     gfx_shutdown();
@@ -54,6 +79,7 @@ void leave_bg(void) {
     dirty = 1;
     menu_open = 0;
     platform_enter_foreground();
+    set_bluealsa_bg_yield(0);
     /* MainUI has exited before launch.sh ran: reclaim built-in exclusive direct route if not on USB DAC */
     EngineAudioInfo ainfo;
     engine_get_audio_info(&ainfo);
@@ -267,7 +293,7 @@ void sleep_set_mode(int m) {
     if (m < 0 || m >= SLEEP_COUNT) m = SLEEP_OFF;
     g_sleep_mode = m;
     g_sleep_end_ms = 0;
-    engine_set_master_gain(1.0f);
+    engine_set_master_gain(app_base_master_gain());
     engine_set_stop_after(0, NULL);
     static const Uint32 MINS_MS[5] = { 0, 15u * 60000u, 30u * 60000u, 45u * 60000u, 60u * 60000u };
     if (m >= SLEEP_15M && m <= SLEEP_60M) {
@@ -297,7 +323,7 @@ void sleep_tick(Uint32 now) {
         g_sleep_mode = SLEEP_OFF;
         g_sleep_end_ms = 0;
         engine_set_pause(1);
-        engine_set_master_gain(1.0f);
+        engine_set_master_gain(app_base_master_gain());
         resume_save();
         if (!bg) {
             ui_toast(TR("睡眠定时已到，已暂停播放", "Sleep timer ended — paused"));
@@ -311,7 +337,7 @@ void sleep_tick(Uint32 now) {
             g_sleep_mode = SLEEP_OFF;
             g_sleep_end_ms = 0;
             engine_set_pause(1);
-            engine_set_master_gain(1.0f);
+            engine_set_master_gain(app_base_master_gain());
             resume_save();
             if (!bg) {
                 ui_toast(TR("睡眠定时已到，已暂停播放", "Sleep timer ended — paused"));
@@ -320,10 +346,11 @@ void sleep_tick(Uint32 now) {
             }
         } else {
             Uint32 rem = g_sleep_end_ms - now;
+            float base_g = app_base_master_gain();
             if (rem <= 15000u) {
-                engine_set_master_gain((float)rem / 15000.0f);
+                engine_set_master_gain(base_g * ((float)rem / 15000.0f));
             } else {
-                engine_set_master_gain(1.0f);
+                engine_set_master_gain(base_g);
             }
         }
     }
@@ -361,11 +388,36 @@ void folder_ensure_loaded(const char *rel_dir) {
 /* ============================ U8: Audio route (USB / Built-in Direct / Bg Dmix) & Dim EQ ============================ */
 static int g_dim_eq_saved_is_builtin = 0;
 
+float app_base_master_gain(void) {
+    static const float k_bt_gain_tbl[4] = { 1.0f, 1.41f, 2.0f, 2.82f };
+    EngineAudioInfo ainfo;
+    engine_get_audio_info(&ainfo);
+    if (ainfo.out_route != ENGINE_ROUTE_BT) return 1.0f;
+    int idx = g_bt_gain_mode;
+    if (idx < 0) idx = 0;
+    if (idx > 3) idx = 3;
+    return k_bt_gain_tbl[idx];
+}
+
+void sync_bt_master_gain(void) {
+    /* Don't override active 15s sleep fade-out; sleep_tick() scales from app_base_master_gain() */
+    if (g_sleep_mode >= SLEEP_15M && g_sleep_mode <= SLEEP_60M && g_sleep_end_ms != 0) {
+        Uint32 now = SDL_GetTicks();
+        if ((int32_t)(g_sleep_end_ms - now) > 0 && (g_sleep_end_ms - now) <= 15000u) return;
+    }
+    engine_set_master_gain(app_base_master_gain());
+}
+
 void sync_builtin_eq_bypass(void) {
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
     EngineAudioInfo ainfo;
     engine_get_audio_info(&ainfo);
+    if (ainfo.out_route == ENGINE_ROUTE_BT) {
+        /* BlueALSA does not pass through usbeq; keep player's built-in 10-band EQ active */
+        engine_set_eq_bypass(0);
+        return;
+    }
     int active_global_eq = (ainfo.out_route == ENGINE_ROUTE_USB)
                            ? ust.eq_enabled
                            : ust.builtin_eq_enabled;
@@ -404,6 +456,28 @@ void apply_usb_audio_route(int force_pause) {
         if (nr > ENGINE_MAX_USB_RATES) nr = ENGINE_MAX_USB_RATES;
         cfg.num_supported_rates = nr;
         for (int i = 0; i < nr; i++) cfg.supported_rates[i] = ust.supported_rates[i];
+    } else if (ust.bt_connected && ust.bt_sample_rate >= 8000) {
+        /* Priority 2: Bluetooth HD Audio via BlueALSA (supports HQPlayer oversampling -> LDAC 96k/24b, aptX-HD 48k/24b) */
+        cfg.out_route = ENGINE_ROUTE_BT;
+        cfg.use_usb = 0;
+        cfg.allow_dsd = 0;
+        cfg.card_index = -1;
+        cfg.hi_res_32bit = g_usb_cfg.hi_res_32bit;
+        cfg.native_rate = 1;
+        cfg.sw_vol_fallback = 0;
+        cfg.oversample_out_mode = g_os_out_mode;
+        cfg.oversample_filter = g_os_filter;
+        cfg.oversample_mult = g_os_mult;
+        cfg.oversample_dsd_mode = OS_DSD_MODE_NATIVE;
+        cfg.oversample_headroom = g_os_headroom;
+        cfg.bt_hw_bits = (ust.bt_bit_depth >= 24) ? 24 : 16;
+        cfg.dac_fmt_mask = (cfg.bt_hw_bits >= 24)
+            ? (ENGINE_DAC_FMT_S16 | ENGINE_DAC_FMT_S24 | ENGINE_DAC_FMT_S32)
+            : ENGINE_DAC_FMT_S16;
+        cfg.max_native_dsd_osr = 0;
+        cfg.supported_rates[0] = ust.bt_sample_rate;
+        cfg.num_supported_rates = 1;
+        snprintf(cfg.bt_codec, sizeof(cfg.bt_codec), "%s", ust.bt_codec[0] ? ust.bt_codec : "A2DP");
     } else if (!bg && ust.builtin_card_index >= 0) {
         /* Priority 2: Built-in audiocodec foreground exclusive lossless direct (Route A: S24_LE, no DSD) */
         cfg.out_route = ENGINE_ROUTE_BUILTIN_DIRECT;
@@ -433,6 +507,7 @@ void apply_usb_audio_route(int force_pause) {
     }
     engine_reconfigure_audio(&cfg, force_pause);
     sync_builtin_eq_bypass();
+    sync_bt_master_gain();
 }
 
 void set_dim_mode_with_eq(int on) {

@@ -30,6 +30,20 @@ void os_alsa_dsd_pause(OsAlsaDsdDev *dev, int pause_on);
 int  os_alsa_dsd_bytes_per_frame(const OsAlsaDsdDev *dev);
 int  os_alsa_dsd_rate(const OsAlsaDsdDev *dev);
 
+/* Direct ALSA PCM backend for Bluetooth (BlueALSA).
+ * Bypasses SDL2's ALSA wrapper (whose snd_pcm_drain deadlocks bluealsa ioplug on close/disconnect)
+ * and uses non-blocking snd_pcm_wait + snd_pcm_drop for instant pause, hotplug, and clean exit. */
+typedef struct OsAlsaBtDev OsAlsaBtDev;
+
+OsAlsaBtDev *os_alsa_bt_open(int rate, int want_24bit, OsAlsaDsdCallback cb, void *userdata);
+void os_alsa_bt_close(OsAlsaBtDev *dev);
+void os_alsa_bt_pause(OsAlsaBtDev *dev, int pause_on);
+int  os_alsa_bt_bytes_per_frame(const OsAlsaBtDev *dev);
+int  os_alsa_bt_hw_bits(const OsAlsaBtDev *dev);
+int  os_alsa_bt_rate(const OsAlsaBtDev *dev);
+int  os_alsa_bt_period_frames(const OsAlsaBtDev *dev);
+const char *os_alsa_bt_dev_name(const OsAlsaBtDev *dev);
+
 #ifdef __cplusplus
 }
 #endif

@@ -138,6 +138,7 @@ extern OsFilter      g_os_filter;
 extern OsMult        g_os_mult;
 extern OsDsdMode     g_os_dsd_mode;
 extern int           g_os_headroom;
+extern int           g_bt_gain_mode;
 extern UsbDacDetail  g_dac_detail;
 extern int           g_dac_detail_scroll;
 extern int           g_usb_sel, g_usb_prev_scr;
@@ -338,6 +339,9 @@ void        lyrics_sync_for_song(int song);
 void        folder_invalidate(void);
 void        folder_ensure_loaded(const char *rel_dir);
 void        sync_builtin_eq_bypass(void);
+float       app_base_master_gain(void);
+void        sync_bt_master_gain(void);
+void        set_bluealsa_bg_yield(int enable);
 void        apply_usb_audio_route(int force_pause);
 void        set_dim_mode_with_eq(int on);
 

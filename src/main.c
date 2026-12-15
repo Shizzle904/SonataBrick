@@ -40,6 +40,7 @@ OsFilter      g_os_filter = OS_FLT_SOXR_LIN;
 OsMult        g_os_mult = OS_MULT_4X;
 OsDsdMode     g_os_dsd_mode = OS_DSD_MODE_NATIVE;
 int           g_os_headroom = OS_HR_TRUE_PEAK;
+int           g_bt_gain_mode = 0;
 UsbDacDetail  g_dac_detail;
 int           g_dac_detail_scroll = 0;
 int           g_usb_sel = 0, g_usb_prev_scr = SCR_GRID;
@@ -109,6 +110,10 @@ void cleanup(void) {
     folder_invalidate();
     free(g_qbuf); g_qbuf = NULL;
     engine_shutdown();
+    /* Let BlueALSA finish tearing down the A2DP PCM FIFO before MainUI re-opens bluealsa,
+     * and always restore pcm.bluealsa from bg null-yield back to normal bluealsa. */
+    usleep(80000);
+    set_bluealsa_bg_yield(0);
     gfx_shutdown();
     art_loader_free_all();
     pl_free_all();
@@ -252,7 +257,43 @@ int main(int argc, char **argv) {
             UsbHotplugEvent uev = USB_HOTPLUG_NONE;
             usbaudio_link_poll(now, platform_is_screen_off() || bg, 0, &uev);
             sync_builtin_eq_bypass();
-            if (uev != USB_HOTPLUG_NONE && g_usb_cfg.enabled) {
+            if (uev == USB_HOTPLUG_BT_CONNECTED || uev == USB_HOTPLUG_BT_CODEC_CHANGED) {
+                if (bg) set_bluealsa_bg_yield(1);
+                apply_usb_audio_route(0);
+                UsbLinkState st;
+                usbaudio_link_get_state(&st);
+                char msg[120];
+                snprintf(msg, sizeof(msg),
+                         (uev == USB_HOTPLUG_BT_CONNECTED)
+                             ? TR("已切换蓝牙音频: %s (%s %dk)", "Bluetooth: %s (%s %dk)")
+                             : TR("蓝牙编码切换: %s (%dk)", "BT Codec: %s (%dk)"),
+                         (uev == USB_HOTPLUG_BT_CONNECTED)
+                             ? (st.bt_dev_name[0] ? st.bt_dev_name : "Bluetooth")
+                             : (st.bt_codec[0] ? st.bt_codec : "A2DP"),
+                         (uev == USB_HOTPLUG_BT_CONNECTED)
+                             ? (st.bt_codec[0] ? st.bt_codec : "A2DP")
+                             : "",
+                         st.bt_sample_rate / 1000);
+                if (uev == USB_HOTPLUG_BT_CODEC_CHANGED) {
+                    snprintf(msg, sizeof(msg), TR("蓝牙编码切换: %s %d kHz", "BT Codec: %s %d kHz"),
+                             st.bt_codec[0] ? st.bt_codec : "A2DP", st.bt_sample_rate / 1000);
+                }
+                ui_toast(msg);
+                dirty = 1;
+            } else if (uev == USB_HOTPLUG_BT_DISCONNECTED) {
+                /* Immediately clear stale Stock OS BT marker files so MainUI never crash-loops on exit */
+                unlink("/tmp/btdev_addr");
+                unlink("/tmp/bt_alsa_volume_dev");
+                if (bg) set_bluealsa_bg_yield(0);
+                if (g_usb_cfg.hotplug_mode >= USB_HOTPLUG_MODE_FULL) {
+                    apply_usb_audio_route(1);
+                    ui_toast(TR("蓝牙耳机已断开，已暂停播放", "Bluetooth disconnected (Paused)"));
+                } else {
+                    apply_usb_audio_route(0);
+                    ui_toast(TR("蓝牙耳机已断开，切回内置音频", "Bluetooth disconnected (Built-in)"));
+                }
+                dirty = 1;
+            } else if (uev != USB_HOTPLUG_NONE && g_usb_cfg.enabled) {
                 if (uev == USB_HOTPLUG_CONNECTED && g_usb_cfg.hotplug_mode >= USB_HOTPLUG_MODE_CONNECT_ONLY) {
                     apply_usb_audio_route(0);
                     UsbLinkState st;

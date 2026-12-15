@@ -124,10 +124,14 @@ typedef struct {
 /* g_eng.dev_mu MUST be held; g_eng.mu MUST NOT be held */
 int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
                              unsigned int native_dsd_fmt, int start_paused) {
-    int had_dev = (g_eng.dev != 0 || g_eng.dsd_dev != NULL);
+    int had_dev = (g_eng.dev != 0 || g_eng.dsd_dev != NULL || g_eng.bt_dev != NULL);
     if (g_eng.dsd_dev) {
         os_alsa_dsd_close(g_eng.dsd_dev);
         g_eng.dsd_dev = NULL;
+    }
+    if (g_eng.bt_dev) {
+        os_alsa_bt_close(g_eng.bt_dev);
+        g_eng.bt_dev = NULL;
     }
     if (g_eng.dev) {
         SDL_PauseAudioDevice(g_eng.dev, 1);
@@ -136,12 +140,13 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
     }
 
     int use_usb = (cfg && (cfg->out_route == ENGINE_ROUTE_USB || cfg->use_usb) && cfg->card_index >= 0);
-    int use_builtin_direct = (!use_usb && cfg && cfg->out_route == ENGINE_ROUTE_BUILTIN_DIRECT && cfg->card_index >= 0);
-    int use_direct = (use_usb || use_builtin_direct);
+    int use_bt = (!use_usb && cfg && cfg->out_route == ENGINE_ROUTE_BT);
+    int use_builtin_direct = (!use_usb && !use_bt && cfg && cfg->out_route == ENGINE_ROUTE_BUILTIN_DIRECT && cfg->card_index >= 0);
+    int use_direct = (use_usb || use_bt || use_builtin_direct);
     if (had_dev && use_usb) {
         /* Allow sunxi-ehci / snd-usb-audio URB teardown & UAC2 clock settle on rate/altset switch */
         usleep(35000);
-    } else if (had_dev && use_builtin_direct) {
+    } else if (had_dev && (use_builtin_direct || use_bt)) {
         usleep(12000);
     }
 
@@ -210,6 +215,81 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
                 cfg->card_index, native_dsd_fmt, rate);
         usleep(30000);
     }
+
+    /* Priority 2: Direct ALSA Bluetooth (BlueALSA) — bypasses SDL2 ALSA wrapper to prevent
+     * snd_pcm_drain deadlocks on bluealsa ioplug, while keeping full 10-band EQ & HQPlayer oversampling. */
+    if (use_bt) {
+        int want_24 = (cfg->hi_res_32bit && cfg->bt_hw_bits >= 24) ? 1 : 0;
+        OsAlsaBtDev *bt = NULL;
+        for (int attempt = 0; attempt < 2 && !bt; attempt++) {
+            if (attempt > 0) usleep(40000);
+            bt = os_alsa_bt_open(rate, want_24, engine_audio_cb, NULL);
+        }
+        if (bt) {
+            int bpf = os_alsa_bt_bytes_per_frame(bt);
+            int new_rate = os_alsa_bt_rate(bt);
+            int bt_bits = os_alsa_bt_hw_bits(bt);
+            int per_frames = os_alsa_bt_period_frames(bt);
+            SDL_AudioFormat bt_fmt = (bt_bits >= 24) ? AUDIO_S32SYS : AUDIO_S16SYS;
+            int need_cb_frames = (per_frames > 16384) ? per_frames : 16384;
+            if (need_cb_frames > g_eng.cb_f32_cap) {
+                float *nb = realloc(g_eng.cb_f32_buf, (size_t)need_cb_frames * (size_t)RING_BPF);
+                if (!nb) {
+                    os_alsa_bt_close(bt);
+                    return -1;
+                }
+                g_eng.cb_f32_buf = nb;
+                g_eng.cb_f32_cap = need_cb_frames;
+            }
+            pthread_mutex_lock(&g_eng.mu);
+            if (g_eng.cur_valid && g_eng.out_rate > 0) {
+                double el = g_eng.cur.offset + (double)(g_eng.rd_pos - g_eng.cur.frame) / (double)g_eng.out_rate;
+                if (el < 0.0) el = 0.0;
+                if (g_eng.cur.dur > 0.0 && el > g_eng.cur.dur) el = g_eng.cur.dur;
+                g_eng.cur.offset = el;
+                g_eng.cur.frame = 0;
+            }
+            g_eng.cur.is_dop = 0;
+            g_eng.cur.is_native_dsd = 0;
+            g_eng.cur.native_dsd_fmt = 0u;
+            g_eng.cur.os_out_mode = OS_OUT_OFF;
+            g_eng.cur.os_filter = OS_FLT_SOXR_LIN;
+            g_eng.cur.os_factor = 1;
+            __atomic_store_n(&g_eng.out_rate, new_rate, __ATOMIC_RELEASE);
+            g_eng.out_format = bt_fmt;
+            g_eng.out_bytes_per_frame = bpf;
+            g_eng.out_hw_bits = bt_bits;
+            g_eng.out_direct_hw = 0;
+            g_eng.out_native_dsd_fmt = 0u;
+            g_eng.ring_cap_frames = RING_CAP_FRAMES;
+            g_eng.ring_wake_low = RING_CAP_FRAMES / 2;
+            g_eng.period_frames = per_frames;
+            g_eng.audio_cfg.use_usb = 0;
+            g_eng.audio_cfg.out_route = ENGINE_ROUTE_BT;
+            g_eng.rd_pos = g_eng.wr_pos = 0;
+            g_eng.nmarks = 0;
+            g_eng.cb_time_us = 0;
+            g_eng.cb_rd = 0;
+            g_eng.dbg_grace = 12;
+            pthread_mutex_unlock(&g_eng.mu);
+
+            dsp_reset_state();
+            dsp_eq_rebuild_for_rate(new_rate);
+
+            g_eng.bt_dev = bt;
+            os_alsa_bt_pause(g_eng.bt_dev, start_paused ? 1 : 0);
+            snprintf(g_eng.audio_info, sizeof(g_eng.audio_info),
+                     "ALSA BT Direct dev=%s route=%d freq=%d period=%d fmt=%s hw_bits=%d(%s)",
+                     os_alsa_bt_dev_name(bt), (int)ENGINE_ROUTE_BT, new_rate, per_frames,
+                     (bt_bits >= 24) ? "S32_LE" : "S16_LE", bt_bits,
+                     cfg->bt_codec[0] ? cfg->bt_codec : "BT");
+            fprintf(stderr, "[AUDIO] %s (paused=%d)\n", g_eng.audio_info, start_paused ? 1 : 0);
+            return 0;
+        }
+        fprintf(stderr, "[AUDIO] WARN: Direct ALSA BT open failed at rate=%d, falling back to default\n", rate);
+        use_bt = 0;
+        use_direct = 0;
+    }
     /* Keep ~92 ms per ALSA period (~185 ms total 2-period buffer) across ALL sample rates
      * so high-rate USB oversampling (176.4-384 kHz) has the same XRUN immunity as 44.1 kHz. */
     uint16_t want_samples = (rate >= 352800) ? 32768
@@ -246,6 +326,17 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
             cands[ncands++] = (OpenCand){ dev_hw, AUDIO_S16SYS, SDL_AUDIO_ALLOW_FORMAT_CHANGE, 16, 1 };
             cands[ncands++] = (OpenCand){ dev_plug, AUDIO_S16SYS, 0, 16, 0 };
         }
+    } else if (use_bt) {
+        /* Bluetooth HD Audio via BlueALSA (LDAC 96k/24b, aptX-HD 48k/24b, aptX/AAC/SBC-XQ 16b).
+         * Try direct "bluealsa" first, then "plug:bluealsa" so S32_LE cleanly adapts to S24_3LE
+         * (aptX-HD / LDAC) without ever downgrading to 16-bit or falling back to speaker. */
+        int bt_bits = (cfg->bt_hw_bits >= 24) ? 24 : 16;
+        if (cfg->hi_res_32bit && bt_bits >= 24) {
+            cands[ncands++] = (OpenCand){ "bluealsa", AUDIO_S32SYS, 0, 24, 0 };
+            cands[ncands++] = (OpenCand){ "plug:bluealsa", AUDIO_S32SYS, 0, 24, 0 };
+        }
+        cands[ncands++] = (OpenCand){ "bluealsa", AUDIO_S16SYS, 0, 16, 0 };
+        cands[ncands++] = (OpenCand){ "plug:bluealsa", AUDIO_S16SYS, 0, 16, 0 };
     } else if (use_builtin_direct) {
         /* Route A: Built-in audiocodec exclusive lossless path (S24_LE via plughw -> usbeq -> hw) */
         snprintf(dev_hw, sizeof(dev_hw), "hw:%d,0", cfg->card_index);
@@ -300,7 +391,7 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
 
     if (!opened && use_direct) {
         fprintf(stderr, "[AUDIO] WARN: %s card %d open failed at rate=%d, falling back to default (PlaybackDmix)\n",
-                use_usb ? "USB" : "Built-in", cfg->card_index, rate);
+                use_usb ? "USB" : (use_bt ? "BT(bluealsa)" : "Built-in"), cfg->card_index, rate);
         used_dev = "default";
         hw_bits = 16;
         direct_hw = 0;
@@ -313,6 +404,7 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
         want.callback = engine_audio_cb;
         opened = open_sdl_with_audiodev(NULL, &want, &have, 0);
         use_usb = 0;
+        use_bt = 0;
         use_builtin_direct = 0;
         use_direct = 0;
     }
@@ -321,9 +413,11 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
 
     /* Verify true kernel ALSA hw_params bit depth for USB DACs & Built-in exclusive direct */
     char real_hw_fmt[32] = "";
-    if (use_direct) {
+    if (use_direct && !use_bt) {
         int real_bits = probe_procfs_hw_bits(cfg->card_index, real_hw_fmt, sizeof(real_hw_fmt));
         if (real_bits > 0) hw_bits = real_bits;
+    } else if (use_bt) {
+        snprintf(real_hw_fmt, sizeof(real_hw_fmt), "%s", cfg->bt_codec[0] ? cfg->bt_codec : "BT");
     }
 
     int bpf = (have.format == AUDIO_F32SYS || have.format == AUDIO_S32SYS) ? 8 : 4;
@@ -366,7 +460,7 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
     if (have.samples > 0) g_eng.period_frames = have.samples;
     if (!use_usb) g_eng.audio_cfg.use_usb = 0;
     if (!use_direct) g_eng.audio_cfg.out_route = ENGINE_ROUTE_DMIX;
-    else g_eng.audio_cfg.out_route = use_usb ? ENGINE_ROUTE_USB : ENGINE_ROUTE_BUILTIN_DIRECT;
+    else g_eng.audio_cfg.out_route = use_usb ? ENGINE_ROUTE_USB : (use_bt ? ENGINE_ROUTE_BT : ENGINE_ROUTE_BUILTIN_DIRECT);
     g_eng.rd_pos = g_eng.wr_pos = 0;
     g_eng.nmarks = 0;
     g_eng.cb_time_us = 0;
@@ -382,7 +476,7 @@ int device_open_audio_locked(const EngineAudioConfig *cfg, int target_rate,
     snprintf(g_eng.audio_info, sizeof(g_eng.audio_info),
              "SDL driver=%s dev=%s route=%d direct=%d usb=%d freq=%d samples=%d ch=%d fmt=0x%x hw_bits=%d(%s)",
              SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
-             used_dev, (int)(use_usb ? ENGINE_ROUTE_USB : (use_builtin_direct ? ENGINE_ROUTE_BUILTIN_DIRECT : ENGINE_ROUTE_DMIX)),
+             used_dev, (int)(use_usb ? ENGINE_ROUTE_USB : (use_bt ? ENGINE_ROUTE_BT : (use_builtin_direct ? ENGINE_ROUTE_BUILTIN_DIRECT : ENGINE_ROUTE_DMIX))),
              direct_hw, use_usb, have.freq, have.samples, have.channels,
              (unsigned)have.format, hw_bits, real_hw_fmt[0] ? real_hw_fmt : "?");
     fprintf(stderr, "[AUDIO] %s (paused=%d)\n", g_eng.audio_info, start_paused ? 1 : 0);
@@ -458,6 +552,7 @@ void engine_get_audio_info(EngineAudioInfo *out) {
     out->direct_hw = g_eng.out_direct_hw;
     out->is_float = (g_eng.out_format == AUDIO_F32SYS) ? 1 : 0;
     out->playing_valid = (g_eng.cur_valid && !g_eng.ended) ? 1 : 0;
+    snprintf(out->bt_codec, sizeof(out->bt_codec), "%s", g_eng.audio_cfg.bt_codec);
     if (g_eng.cur_valid) {
         out->src_sample_rate = g_eng.cur.src_rate;
         out->src_bit_depth = g_eng.cur.src_bits;

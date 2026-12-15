@@ -45,6 +45,7 @@ typedef struct {
     float    sm_r;
     float    dyn_floor_db;
     float    dyn_peak_db;
+    double   lim_env;
     OsDitherState dither_st;
     double        eq_z[2][EQ_BANDS][2];
 } AudioDspState;
@@ -102,9 +103,10 @@ typedef struct {
     int               queue_cap;
     int               dec_pos;
 
-    /* Audio devices (SDL for PCM/DoP, ALSA direct for Native DSD) & decoder thread */
+    /* Audio devices (SDL for USB/Built-in PCM, ALSA direct for Native DSD & Bluetooth BlueALSA) */
     SDL_AudioDeviceID dev;
     OsAlsaDsdDev     *dsd_dev;
+    OsAlsaBtDev      *bt_dev;
     pthread_t         dec_thr;
     int               dec_thr_started;
     EngineAudioConfig audio_cfg;

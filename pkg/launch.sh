@@ -60,6 +60,9 @@ if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
     ALIVE=1
 fi
 if [ "$ALIVE" -eq 0 ]; then
+    if [ -r /tmp/btaudio_rt/20-bluealsa.normal.conf ] && [ -w /tmp/btaudio_rt/20-bluealsa.conf ]; then
+        cat /tmp/btaudio_rt/20-bluealsa.normal.conf > /tmp/btaudio_rt/20-bluealsa.conf 2>/dev/null || true
+    fi
     if [ -f /tmp/vibe_stopped_pids ]; then
         while read -r pid; do
             [ -n "$pid" ] && kill -CONT "$pid" 2>/dev/null || true

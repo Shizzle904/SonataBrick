@@ -415,6 +415,21 @@ void draw_now(void) {
                     flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, fmt_pill, ACCENT, 14, 42, 40, 205, ACCENT.r, ACCENT.g, ACCENT.b, 190);
                     flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, os_pill, ACCENT, 12, 34, 34, 195, ACCENT.r, ACCENT.g, ACCENT.b, 165);
                 }
+            } else if (ainfo.out_route == ENGINE_ROUTE_BT) {
+                char bt_lbl[40];
+                snprintf(bt_lbl, sizeof(bt_lbl), "BT %.16s", ainfo.bt_codec[0] ? ainfo.bt_codec : "A2DP");
+                const char *bd_s = (ainfo.hw_bit_depth >= 24 ? "24-bit" : "16-bit");
+                snprintf(fmt_pill, sizeof(fmt_pill), "%s \xC2\xB7 %s", bd_s, sr_s);
+                if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
+                    const OsFilterMeta *fm = os_filter_meta(ainfo.os_filter);
+                    snprintf(os_pill, sizeof(os_pill), "%dx %s", ainfo.os_factor, fm->short_badge);
+                } else {
+                    snprintf(os_pill, sizeof(os_pill), "%s", TR("蓝牙高清直出", "BT Direct"));
+                }
+                SDL_Color fg = { 130, 195, 255, 255 };
+                flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, bt_lbl, fg, 22, 38, 72, 220, 110, 175, 255, 220);
+                flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, fmt_pill, fg, 22, 38, 72, 210, 110, 175, 255, 195);
+                flow_draw_pill(&px, &pill_y, tx, pmax, y_lim, pill_h, gap_x, gap_y, os_pill, fg, 18, 32, 62, 195, 100, 160, 235, 175);
             } else if (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT) {
                 const char *bi_lbl = ust.hp_plugged ? TR("内置 3.5mm 直通", "3.5mm Direct") : TR("内置扬声器直通", "Speaker Direct");
                 const char *bd_s = (ainfo.hw_bit_depth == 24 ? "24-bit" : "16-bit");

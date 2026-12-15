@@ -128,10 +128,11 @@ void draw_usb_audio(void) {
 
     /* Top overview card (y = 72..188) */
     fill_round(S(28), S(72), W - S(56), S(116), S(14), cr, cg, cb, 255);
+    int hi_ext = ((ust.daemon_alive && ust.connected) || ust.bt_connected);
     draw_round_outline(S(28), S(72), W - S(56), S(116), S(14), S(2),
-                       (ust.daemon_alive && ust.connected) ? ar : 100,
-                       (ust.daemon_alive && ust.connected) ? ag : 100,
-                       (ust.daemon_alive && ust.connected) ? ab : 115, 220);
+                       hi_ext ? ar : 100,
+                       hi_ext ? ag : 100,
+                       hi_ext ? ab : 115, 220);
 
     char line1[200], line2[200], line3[200];
     if (ainfo.playing_valid) {
@@ -173,6 +174,10 @@ void draw_usb_audio(void) {
                                           "Output: %s%s \xC2\xB7 %s %s \xC2\xB7 USB EQ: %s"),
                  fmt_buf, ainfo.os_is_native_dsd ? TR(" (USB直通)", " (USB Raw)") : (ainfo.direct_hw ? TR(" (hw直通)", " (hw)") : ""),
                  out_sr_s, g_usb_cfg.native_rate ? TR("原生", "Native") : TR("固定", "Fixed"), eq_s);
+    } else if (ainfo.out_route == ENGINE_ROUTE_BT) {
+        snprintf(line2, sizeof(line2), TR("输出链路: %s (蓝牙 %.12s) \xC2\xB7 %s \xC2\xB7 播放器内置 EQ",
+                                          "Output: %s (BT %.12s) \xC2\xB7 %s \xC2\xB7 Player EQ"),
+                 fmt_buf, ainfo.bt_codec[0] ? ainfo.bt_codec : "A2DP", out_sr_s);
     } else if (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT) {
         snprintf(line2, sizeof(line2), TR("输出链路: %s (内置独占·%s) \xC2\xB7 %s \xC2\xB7 内置 EQ: %s",
                                           "Output: %s (Built-in Direct·%s) \xC2\xB7 %s \xC2\xB7 EQ: %s"),
@@ -194,6 +199,14 @@ void draw_usb_audio(void) {
                      ust.daemon_pid, (ust.eq_plugin_installed && ust.asound_hooked) ? TR("EQ已挂载", "EQ Ready") : TR("EQ未挂载", "No EQ"),
                      ust.card_index, ust.card_name[0] ? ust.card_name : "USB Audio", ust.db_cur);
         }
+    } else if (ust.bt_connected) {
+        char sr_bt[24];
+        fmt_rate_khz(ust.bt_sample_rate > 0 ? ust.bt_sample_rate : 48000, sr_bt, sizeof(sr_bt));
+        snprintf(line3, sizeof(line3), TR("蓝牙耳机: %.32s \xC2\xB7 %s \xC2\xB7 %d-bit %s (BlueALSA 直通)",
+                                          "BT Audio: %.32s \xC2\xB7 %s \xC2\xB7 %d-bit %s (BlueALSA Direct)"),
+                 ust.bt_dev_name[0] ? ust.bt_dev_name : "Bluetooth",
+                 ust.bt_codec[0] ? ust.bt_codec : "A2DP",
+                 ust.bt_bit_depth > 0 ? ust.bt_bit_depth : 16, sr_bt);
     } else if (ust.daemon_alive) {
         snprintf(line3, sizeof(line3), TR("守护 PID %d \xC2\xB7 %s \xC2\xB7 内置声卡 (%s · 独立 EQ 配置)",
                                           "Daemon PID %d \xC2\xB7 %s \xC2\xB7 Built-in (%s · Device-Bound EQ)"),
@@ -206,7 +219,7 @@ void draw_usb_audio(void) {
 
     draw_text(F_M, line1, S(48), S(80),  W - S(96), 0, ainfo.playing_valid ? ACCENT : GRAY);
     draw_text(F_S, line2, S(48), S(118), W - S(96), 0, ainfo.out_route != ENGINE_ROUTE_DMIX ? COL_BLUE : WHITE);
-    draw_text(F_S, line3, S(48), S(150), W - S(96), 0, ust.daemon_alive ? GRAY : COL_ERR);
+    draw_text(F_S, line3, S(48), S(150), W - S(96), 0, (ust.daemon_alive || ust.bt_connected) ? GRAY : COL_ERR);
 
     const char *names[USB_OPT_COUNT] = {
         TR("USB DAC 硬件详情", "USB DAC Hardware Details"),
@@ -225,6 +238,13 @@ void draw_usb_audio(void) {
     if (ust.daemon_alive && ust.connected && ust.card_index >= 0) {
         snprintf(vals[0], sizeof(vals[0]), TR("%.26s \xC2\xB7 查看位深与采样率 \xE2\x80\xBA", "%.26s \xC2\xB7 View Formats \xE2\x80\xBA"),
                  ust.card_name[0] ? ust.card_name : "USB DAC");
+    } else if (ust.bt_connected) {
+        char sr_bt[24];
+        fmt_rate_khz(ust.bt_sample_rate > 0 ? ust.bt_sample_rate : 48000, sr_bt, sizeof(sr_bt));
+        snprintf(vals[0], sizeof(vals[0]), TR("蓝牙 %.16s (%s · %d-bit %s)", "BT %.16s (%s · %d-bit %s)"),
+                 ust.bt_dev_name[0] ? ust.bt_dev_name : "Audio",
+                 ust.bt_codec[0] ? ust.bt_codec : "A2DP",
+                 ust.bt_bit_depth > 0 ? ust.bt_bit_depth : 16, sr_bt);
     } else {
         snprintf(vals[0], sizeof(vals[0]), "%s",
                  TR("当前内置直通 (24-bit 44.1~192k)", "Built-in Direct (24-bit 44.1-192k)"));

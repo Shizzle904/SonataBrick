@@ -59,6 +59,7 @@ static void dsp_state_zero_internal(void) {
     dsp_st.sm_r = 0.0f;
     dsp_st.dyn_floor_db = -38.0f;
     dsp_st.dyn_peak_db = -14.0f;
+    dsp_st.lim_env = 0.0;
     os_dither_reset(&dsp_st.dither_st);
     memset(dsp_st.eq_z, 0, sizeof(dsp_st.eq_z));
 }
@@ -216,7 +217,7 @@ int engine_has_active_eq(void) {
 
 void engine_set_master_gain(float gain) {
     if (gain < 0.0f) gain = 0.0f;
-    if (gain > 1.0f) gain = 1.0f;
+    if (gain > 4.0f) gain = 4.0f;
     __atomic_store(&master_gain, &gain, __ATOMIC_RELAXED);
 }
 
@@ -281,6 +282,7 @@ static inline void dsp_fused_loop(const float *in_f32, uint8_t *out_stream, int 
                                   double target_mix, double target_pre,
                                   double mix_step, double pre_step,
                                   int gain_active, double g_cur, double g_step,
+                                  int boost_lim, double lim_atk, double lim_rel,
                                   int apply_clip_dither, int high_rate, int vu_on,
                                   double *out_sl, double *out_sr) {
     double sl = 0.0, sr = 0.0;
@@ -288,6 +290,7 @@ static inline void dsp_fused_loop(const float *in_f32, uint8_t *out_stream, int 
     int32_t *si = (int32_t *)out_stream;
     int16_t *ss = (int16_t *)out_stream;
     double steady_pre = dsp_st.eq_pre_cur;
+    double env = dsp_st.lim_env;
 
     for (int i = 0; i < frames; i++) {
         double dl = (double)in_f32[i * 2];
@@ -318,6 +321,20 @@ static inline void dsp_fused_loop(const float *in_f32, uint8_t *out_stream, int 
             dl *= g_cur;
             dr *= g_cur;
             g_cur += g_step;
+            if (boost_lim) {
+                /* Stereo-linked smooth envelope dynamic limiter: scales whole waveform cleanly
+                 * above -2.2 dBFS (0.78 -> 0.94 ceiling) instead of hard-chopping peaks! */
+                double al = fabs(dl), ar = fabs(dr);
+                double pk = (al > ar) ? al : ar;
+                double coef = (pk > env) ? lim_atk : lim_rel;
+                env = pk + coef * (env - pk);
+                if (env > 0.78) {
+                    double out_lvl = 0.78 + 0.16 * tanh((env - 0.78) / 0.16);
+                    double gr = out_lvl / env;
+                    dl *= gr;
+                    dr *= gr;
+                }
+            }
         }
 
         if (apply_clip_dither) {
@@ -368,6 +385,8 @@ static inline void dsp_fused_loop(const float *in_f32, uint8_t *out_stream, int 
             ss[i * 2 + 1] = (int16_t)qr;
         }
     }
+    if (env < 1e-18) env = 0.0;
+    dsp_st.lim_env = boost_lim ? env : 0.0;
     *out_sl = sl;
     *out_sr = sr;
 }
@@ -377,20 +396,24 @@ static void dsp_dispatch_fmt(const float *in_f32, uint8_t *out_stream, int frame
                              double target_mix, double target_pre,
                              double mix_step, double pre_step,
                              int gain_active, double g0, double g_step,
+                             int boost_lim, double lim_atk, double lim_rel,
                              int apply_clip_dither, int high_rate, int vu_on,
                              double *sl, double *sr) {
     if (eq_mode == 0) {
         dsp_fused_loop(in_f32, out_stream, frames, fmt_kind, e, 0,
                        target_mix, target_pre, mix_step, pre_step,
-                       gain_active, g0, g_step, apply_clip_dither, high_rate, vu_on, sl, sr);
+                       gain_active, g0, g_step, boost_lim, lim_atk, lim_rel,
+                       apply_clip_dither, high_rate, vu_on, sl, sr);
     } else if (eq_mode == 1) {
         dsp_fused_loop(in_f32, out_stream, frames, fmt_kind, e, 1,
                        target_mix, target_pre, mix_step, pre_step,
-                       gain_active, g0, g_step, apply_clip_dither, high_rate, vu_on, sl, sr);
+                       gain_active, g0, g_step, boost_lim, lim_atk, lim_rel,
+                       apply_clip_dither, high_rate, vu_on, sl, sr);
     } else {
         dsp_fused_loop(in_f32, out_stream, frames, fmt_kind, e, 2,
                        target_mix, target_pre, mix_step, pre_step,
-                       gain_active, g0, g_step, apply_clip_dither, high_rate, vu_on, sl, sr);
+                       gain_active, g0, g_step, boost_lim, lim_atk, lim_rel,
+                       apply_clip_dither, high_rate, vu_on, sl, sr);
     }
 }
 
@@ -405,7 +428,7 @@ void dsp_process_block(const float *in_f32, uint8_t *out_stream, int frames,
     }
 
     if (target_gain < 0.0f) target_gain = 0.0f;
-    if (target_gain > 3.0f) target_gain = 3.0f;
+    if (target_gain > 4.0f) target_gain = 4.0f;
 
     /* Acquire active EQ parameter slot from 3-slot triple buffer */
     int idx = __atomic_load_n(&eq_pub_idx, __ATOMIC_ACQUIRE);
@@ -441,6 +464,9 @@ void dsp_process_block(const float *in_f32, uint8_t *out_stream, int frames,
 
     float g0 = dsp_st.prev_gain;
     int gain_active = (fabsf(target_gain - 1.0f) > 0.0005f || fabsf(g0 - 1.0f) > 0.0005f);
+    int boost_lim = (target_gain > 1.01f || g0 > 1.01f) ? 1 : 0;
+    double lim_atk = boost_lim ? exp(-1.0 / (0.0008 * (double)rate)) : 0.0;
+    double lim_rel = boost_lim ? exp(-1.0 / (0.140  * (double)rate)) : 0.0;
     double g_step = (frames > 0) ? ((double)target_gain - (double)g0) / (double)frames : 0.0;
     int apply_clip_dither = (eq_mode != 0 || gain_active || src_needs_dither) ? 1 : 0;
 
@@ -455,23 +481,23 @@ void dsp_process_block(const float *in_f32, uint8_t *out_stream, int frames,
         if (fmt_kind == 0) {
             dsp_dispatch_fmt(in_f32, out_stream, frames, 0, e, eq_mode,
                              target_mix, target_pre, mix_step, pre_step,
-                             gain_active, (double)g0, g_step, apply_clip_dither,
-                             high_rate, vu_enabled, &sl, &sr);
+                             gain_active, (double)g0, g_step, boost_lim, lim_atk, lim_rel,
+                             apply_clip_dither, high_rate, vu_enabled, &sl, &sr);
         } else if (fmt_kind == 1) {
             dsp_dispatch_fmt(in_f32, out_stream, frames, 1, e, eq_mode,
                              target_mix, target_pre, mix_step, pre_step,
-                             gain_active, (double)g0, g_step, apply_clip_dither,
-                             high_rate, vu_enabled, &sl, &sr);
+                             gain_active, (double)g0, g_step, boost_lim, lim_atk, lim_rel,
+                             apply_clip_dither, high_rate, vu_enabled, &sl, &sr);
         } else if (fmt_kind == 2) {
             dsp_dispatch_fmt(in_f32, out_stream, frames, 2, e, eq_mode,
                              target_mix, target_pre, mix_step, pre_step,
-                             gain_active, (double)g0, g_step, apply_clip_dither,
-                             high_rate, vu_enabled, &sl, &sr);
+                             gain_active, (double)g0, g_step, boost_lim, lim_atk, lim_rel,
+                             apply_clip_dither, high_rate, vu_enabled, &sl, &sr);
         } else {
             dsp_dispatch_fmt(in_f32, out_stream, frames, 3, e, eq_mode,
                              target_mix, target_pre, mix_step, pre_step,
-                             gain_active, (double)g0, g_step, apply_clip_dither,
-                             high_rate, vu_enabled, &sl, &sr);
+                             gain_active, (double)g0, g_step, boost_lim, lim_atk, lim_rel,
+                             apply_clip_dither, high_rate, vu_enabled, &sl, &sr);
         }
 
         /* End-of-block denormal flush (|z| < 1e-18) */

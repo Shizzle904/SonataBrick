@@ -24,7 +24,8 @@ typedef struct {
 typedef enum {
     ENGINE_ROUTE_DMIX = 0,
     ENGINE_ROUTE_BUILTIN_DIRECT = 1,
-    ENGINE_ROUTE_USB = 2
+    ENGINE_ROUTE_USB = 2,
+    ENGINE_ROUTE_BT = 3
 } EngineAudioRoute;
 
 typedef struct {
@@ -39,6 +40,8 @@ typedef struct {
     int          num_supported_rates;
     unsigned int dac_fmt_mask; /* ENGINE_DAC_FMT_* probed from stream0 or built-in codec */
     int          max_native_dsd_osr; /* 0 = none, 64 / 128 / 256 */
+    int          bt_hw_bits;   /* 24 for LDAC/aptX-HD, 16 for SBC/AAC/aptX */
+    char         bt_codec[24];
     OsOutMode    oversample_out_mode;
     OsFilter     oversample_filter;
     OsMult       oversample_mult;
@@ -56,6 +59,7 @@ typedef struct {
     int    direct_hw;      /* 1 = opened hw:N,0 directly (bypassing ALSA plug) */
     int    is_float;
     int    playing_valid;
+    char   bt_codec[24];
     int    src_sample_rate;
     int    src_bit_depth;
     int    src_channels;
@@ -104,7 +108,7 @@ int   engine_get_eq_bypass(void);
 int   engine_has_active_eq(void);
 
 /* U1: Sleep timer master gain fade-out & end-of-track / end-of-album stop */
-void  engine_set_master_gain(float gain);     /* 0.0 .. 1.0 */
+void  engine_set_master_gain(float gain);     /* 0.0 .. 4.0 (soft-clipped > 1.0) */
 void  engine_set_stop_after(int mode, const char *album_name); /* 0=off, 1=after track, 2=after album */
 int   engine_consume_sleep_stop(void);        /* returns 1 once when boundary sleep stop fired */
 

@@ -63,9 +63,12 @@ void engine_audio_cb(void *ud, Uint8 *stream, int len) {
     static __thread int rt_done = 0;
     if (!rt_done) {
         rt_done = 1;
-        struct sched_param sp;
-        sp.sched_priority = 20;
-        if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp)) {}
+        /* Keep Bluetooth writer at SCHED_OTHER so it never starves SCHED_OTHER bluealsa daemon */
+        if (g_eng.bt_dev == NULL) {
+            struct sched_param sp;
+            sp.sched_priority = 20;
+            if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp)) {}
+        }
     }
 
     int64_t t0 = engine_now_us();
@@ -260,6 +263,7 @@ void engine_apply_pause(void) {
 
     pthread_mutex_lock(&g_eng.dev_mu);
     if (g_eng.dsd_dev) os_alsa_dsd_pause(g_eng.dsd_dev, p);
+    if (g_eng.bt_dev)  os_alsa_bt_pause(g_eng.bt_dev, p);
     if (g_eng.dev) SDL_PauseAudioDevice(g_eng.dev, p);
     pthread_mutex_unlock(&g_eng.dev_mu);
 }
@@ -375,6 +379,7 @@ int engine_init(void) {
     if (pthread_create(&g_eng.dec_thr, NULL, decoder_main, NULL) != 0) {
         pthread_mutex_lock(&g_eng.dev_mu);
         if (g_eng.dsd_dev) { os_alsa_dsd_close(g_eng.dsd_dev); g_eng.dsd_dev = NULL; }
+        if (g_eng.bt_dev)  { os_alsa_bt_close(g_eng.bt_dev);   g_eng.bt_dev = NULL; }
         if (g_eng.dev) { SDL_CloseAudioDevice(g_eng.dev); g_eng.dev = 0; }
         pthread_mutex_unlock(&g_eng.dev_mu);
         free(g_eng.cb_f32_buf); g_eng.cb_f32_buf = NULL; g_eng.cb_f32_cap = 0;
@@ -403,6 +408,7 @@ void engine_shutdown(void) {
 
     pthread_mutex_lock(&g_eng.dev_mu);
     if (g_eng.dsd_dev) { os_alsa_dsd_close(g_eng.dsd_dev); g_eng.dsd_dev = NULL; }
+    if (g_eng.bt_dev)  { os_alsa_bt_close(g_eng.bt_dev);   g_eng.bt_dev = NULL; }
     if (g_eng.dev) { SDL_CloseAudioDevice(g_eng.dev); g_eng.dev = 0; }
     pthread_mutex_unlock(&g_eng.dev_mu);
 
@@ -442,6 +448,7 @@ void engine_reset(void) {
 
     pthread_mutex_lock(&g_eng.dev_mu);
     if (g_eng.dsd_dev) os_alsa_dsd_pause(g_eng.dsd_dev, 1);
+    if (g_eng.bt_dev)  os_alsa_bt_pause(g_eng.bt_dev, 1);
     if (g_eng.dev) SDL_PauseAudioDevice(g_eng.dev, 1);
     pthread_mutex_unlock(&g_eng.dev_mu);
 }
@@ -558,6 +565,7 @@ void engine_set_pause(int p) {
 
     pthread_mutex_lock(&g_eng.dev_mu);
     if (g_eng.dsd_dev) os_alsa_dsd_pause(g_eng.dsd_dev, p);
+    if (g_eng.bt_dev)  os_alsa_bt_pause(g_eng.bt_dev, p);
     if (g_eng.dev) SDL_PauseAudioDevice(g_eng.dev, p);
     pthread_mutex_unlock(&g_eng.dev_mu);
 }

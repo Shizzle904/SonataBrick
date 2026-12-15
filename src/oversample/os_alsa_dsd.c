@@ -25,6 +25,7 @@ typedef unsigned long snd_pcm_uframes_t;
 typedef long snd_pcm_sframes_t;
 
 #define ALSA_STREAM_PLAYBACK      0
+#define ALSA_PCM_NONBLOCK         1
 #define ALSA_ACCESS_RW_INTERLEAVED 3
 
 typedef int (*fn_pcm_open)(snd_pcm_t **, const char *, int, int);
@@ -32,6 +33,9 @@ typedef int (*fn_pcm_close)(snd_pcm_t *);
 typedef int (*fn_pcm_drop)(snd_pcm_t *);
 typedef int (*fn_pcm_prepare)(snd_pcm_t *);
 typedef int (*fn_pcm_recover)(snd_pcm_t *, int, int);
+typedef int (*fn_pcm_wait)(snd_pcm_t *, int);
+typedef int (*fn_pcm_set_params)(snd_pcm_t *, int, int, unsigned int, unsigned int, int, unsigned int);
+typedef const char *(*fn_strerror)(int);
 typedef snd_pcm_sframes_t (*fn_pcm_writei)(snd_pcm_t *, const void *, snd_pcm_uframes_t);
 typedef int (*fn_pcm_format_value)(const char *);
 typedef int (*fn_hw_malloc)(snd_pcm_hw_params_t **);
@@ -54,6 +58,9 @@ typedef struct {
     fn_pcm_drop                pcm_drop;
     fn_pcm_prepare             pcm_prepare;
     fn_pcm_recover             pcm_recover;
+    fn_pcm_wait                pcm_wait;
+    fn_pcm_set_params          pcm_set_params;
+    fn_strerror                alsa_strerror;
     fn_pcm_writei              pcm_writei;
     fn_pcm_format_value        pcm_format_value;
     fn_hw_malloc               hw_malloc;
@@ -96,6 +103,9 @@ static int load_alsa_api(void) {
     LOAD_SYM(pcm_drop,                "snd_pcm_drop");
     LOAD_SYM(pcm_prepare,             "snd_pcm_prepare");
     LOAD_SYM(pcm_recover,             "snd_pcm_recover");
+    g_alsa.pcm_wait       = (fn_pcm_wait)dlsym(dl, "snd_pcm_wait");
+    g_alsa.pcm_set_params = (fn_pcm_set_params)dlsym(dl, "snd_pcm_set_params");
+    g_alsa.alsa_strerror  = (fn_strerror)dlsym(dl, "snd_strerror");
     LOAD_SYM(pcm_writei,              "snd_pcm_writei");
     LOAD_SYM(pcm_format_value,        "snd_pcm_format_value");
     LOAD_SYM(hw_malloc,               "snd_pcm_hw_params_malloc");
@@ -344,4 +354,304 @@ int os_alsa_dsd_bytes_per_frame(const OsAlsaDsdDev *dev) {
 
 int os_alsa_dsd_rate(const OsAlsaDsdDev *dev) {
     return dev ? dev->rate : 0;
+}
+
+/* ==================== Direct ALSA Bluetooth (BlueALSA) PCM Backend ==================== */
+
+struct OsAlsaBtDev {
+    char              dev_name[32];
+    int               rate;
+    int               want_24bit;
+    int               hw_bits;
+    int               bytes_per_frame;
+    int               period_frames;
+    OsAlsaDsdCallback cb;
+    void             *userdata;
+    uint8_t          *buf;
+    int               buf_bytes;
+    int16_t          *s16_buf;     /* on-the-fly S32->S16 fallback buffer if bluealsa rejects S32_LE */
+
+    pthread_t         thr;
+    int               thr_ok;
+    volatile int      quit;
+    volatile int      paused;
+    volatile int      exited;
+    volatile int      detached;    /* 0=joined, 1=caller detached (thread frees), 2=thread finished */
+};
+
+static snd_pcm_t *open_bt_pcm_async(int req_rate, int want_24bit, int *out_downshift_s16,
+                                    char *out_dev, size_t out_dev_sz) {
+    *out_downshift_s16 = 0;
+    /* When BtAudioBrick's runtime config is present, ALWAYS use pcm.bluealsa_direct so
+     * we never collide with pcm.bluealsa (which yields to type null during bg playback). */
+    const char *devs[2];
+    int ndevs = 0;
+    if (access("/tmp/btaudio_rt/20-bluealsa.bg.conf", R_OK) == 0) {
+        devs[ndevs++] = "bluealsa_direct";
+    } else {
+        devs[ndevs++] = "bluealsa";
+        devs[ndevs++] = "plug:bluealsa";
+    }
+    int fmt_s32 = g_alsa.pcm_format_value("S32_LE");
+    int fmt_s16 = g_alsa.pcm_format_value("S16_LE");
+    unsigned int u_rate = (unsigned int)(req_rate >= 8000 ? req_rate : 48000);
+
+    for (int di = 0; di < ndevs; di++) {
+        for (int pass = 0; pass < (want_24bit ? 2 : 1); pass++) {
+            int try_s32 = (want_24bit && pass == 0 && fmt_s32 >= 0);
+            int alsa_fmt = try_s32 ? fmt_s32 : fmt_s16;
+            if (alsa_fmt < 0) continue;
+
+            snd_pcm_t *pcm = NULL;
+            int rc = g_alsa.pcm_open(&pcm, devs[di], ALSA_STREAM_PLAYBACK, ALSA_PCM_NONBLOCK);
+            if (rc < 0 || !pcm) continue;
+
+            if (g_alsa.pcm_set_params) {
+                /* Official ALSA helper: configures BOTH hw_params and sw_params cleanly (proven on bluealsa) */
+                rc = g_alsa.pcm_set_params(pcm, alsa_fmt, ALSA_ACCESS_RW_INTERLEAVED,
+                                           2u, u_rate, 1, 160000u);
+            } else {
+                snd_pcm_hw_params_t *hw = NULL;
+                rc = g_alsa.hw_malloc(&hw);
+                if (rc == 0 && hw) {
+                    unsigned int r_near = u_rate, buf_us = 160000u, per_us = 25000u;
+                    int dir = 0;
+                    rc = g_alsa.hw_any(pcm, hw);
+                    if (rc >= 0) rc = g_alsa.hw_set_access(pcm, hw, ALSA_ACCESS_RW_INTERLEAVED);
+                    if (rc >= 0) rc = g_alsa.hw_set_format(pcm, hw, alsa_fmt);
+                    if (rc >= 0) rc = g_alsa.hw_set_channels(pcm, hw, 2u);
+                    if (rc >= 0) rc = g_alsa.hw_set_rate_near(pcm, hw, &r_near, &dir);
+                    if (rc >= 0) {
+                        g_alsa.hw_set_buffer_time_near(pcm, hw, &buf_us, &dir);
+                        g_alsa.hw_set_period_time_near(pcm, hw, &per_us, &dir);
+                        rc = g_alsa.hw_apply(pcm, hw);
+                    }
+                    g_alsa.hw_free(hw);
+                }
+            }
+            if (rc == 0) {
+                *out_downshift_s16 = (want_24bit && !try_s32) ? 1 : 0;
+                snprintf(out_dev, out_dev_sz, "%s", devs[di]);
+                fprintf(stderr, "[AUDIO] BT stream opened: dev=%s fmt=%s rate=%u (downshift16=%d)\n",
+                        devs[di], try_s32 ? "S32_LE" : "S16_LE", u_rate, *out_downshift_s16);
+                return pcm;
+            }
+            fprintf(stderr, "[AUDIO] BT set_params '%s' (%s @ %u) failed: %s\n",
+                    devs[di], try_s32 ? "S32_LE" : "S16_LE", u_rate,
+                    g_alsa.alsa_strerror ? g_alsa.alsa_strerror(rc) : "?");
+            g_alsa.pcm_close(pcm);
+        }
+    }
+    return NULL;
+}
+
+static void *alsa_bt_writer_thread(void *arg) {
+    OsAlsaBtDev *d = (OsAlsaBtDev *)arg;
+    snd_pcm_t *pcm = NULL;
+    int downshift_s16 = 0;
+    int open_fail_backoff = 0;
+    int logged_flow = 0;
+
+    while (!__atomic_load_n(&d->quit, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&d->paused, __ATOMIC_ACQUIRE)) {
+            if (pcm) {
+                if (g_alsa.pcm_drop) g_alsa.pcm_drop(pcm);
+                if (g_alsa.pcm_close) g_alsa.pcm_close(pcm);
+                pcm = NULL;
+                logged_flow = 0;
+            }
+            open_fail_backoff = 0;
+            usleep(20000);
+            continue;
+        }
+
+        if (!pcm) {
+            if (open_fail_backoff > 0) {
+                open_fail_backoff--;
+                usleep(50000);
+                continue;
+            }
+            char opened_dev[32] = "bluealsa";
+            pcm = open_bt_pcm_async(d->rate, d->want_24bit, &downshift_s16,
+                                    opened_dev, sizeof(opened_dev));
+            if (!pcm) {
+                open_fail_backoff = 3; /* retry every 150ms while playing (fast handoff from MainUI) */
+                continue;
+            }
+            snprintf(d->dev_name, sizeof(d->dev_name), "%s", opened_dev);
+            logged_flow = 0;
+        }
+
+        if (__atomic_load_n(&d->quit, __ATOMIC_ACQUIRE)) break;
+        if (d->cb) {
+            d->cb(d->userdata, d->buf, d->buf_bytes);
+        } else {
+            memset(d->buf, 0, (size_t)d->buf_bytes);
+        }
+
+        const uint8_t *p = d->buf;
+        int write_bpf = d->bytes_per_frame;
+        if (downshift_s16 && d->s16_buf && d->bytes_per_frame == 8) {
+            const int32_t *src = (const int32_t *)d->buf;
+            int nsamp = d->period_frames * 2;
+            for (int i = 0; i < nsamp; i++) {
+                d->s16_buf[i] = (int16_t)(src[i] >> 16);
+            }
+            p = (const uint8_t *)d->s16_buf;
+            write_bpf = 4;
+        }
+
+        snd_pcm_uframes_t rem = (snd_pcm_uframes_t)d->period_frames;
+        int eagain_streak = 0;
+        while (rem > 0 && !__atomic_load_n(&d->quit, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&d->paused, __ATOMIC_ACQUIRE)) {
+            snd_pcm_sframes_t n = g_alsa.pcm_writei(pcm, p, rem);
+            if (n > 0) {
+                if (!logged_flow) {
+                    fprintf(stderr, "[AUDIO] BT stream flowing (%ld frames written, rate=%d)\n",
+                            (long)n, d->rate);
+                    logged_flow = 1;
+                }
+                p += (size_t)n * (size_t)write_bpf;
+                rem -= (snd_pcm_uframes_t)n;
+                eagain_streak = 0;
+            } else if (n == -EAGAIN) {
+                eagain_streak++;
+                int wrc = g_alsa.pcm_wait ? g_alsa.pcm_wait(pcm, 40) : 0;
+                if (wrc < 0) {
+                    if (g_alsa.pcm_recover(pcm, wrc, 1) < 0) {
+                        g_alsa.pcm_drop(pcm);
+                        g_alsa.pcm_close(pcm);
+                        pcm = NULL;
+                        open_fail_backoff = 6;
+                        break;
+                    }
+                } else {
+                    /* Always yield briefly on repeated -EAGAIN so we NEVER spin 100% CPU */
+                    if (!g_alsa.pcm_wait || wrc == 1 || eagain_streak >= 2) {
+                        usleep(4000);
+                    }
+                    if (eagain_streak > 250) {
+                        fprintf(stderr, "[AUDIO] BT stream stalled (>1s EAGAIN), reopening...\n");
+                        g_alsa.pcm_drop(pcm);
+                        g_alsa.pcm_close(pcm);
+                        pcm = NULL;
+                        open_fail_backoff = 4;
+                        break;
+                    }
+                }
+            } else {
+                int rrc = g_alsa.pcm_recover(pcm, (int)n, 1);
+                if (rrc < 0) {
+                    fprintf(stderr, "[AUDIO] BT write failed (%d: %s), closing stream\n",
+                            (int)n, g_alsa.alsa_strerror ? g_alsa.alsa_strerror((int)n) : "?");
+                    g_alsa.pcm_drop(pcm);
+                    g_alsa.pcm_close(pcm);
+                    pcm = NULL;
+                    open_fail_backoff = 8;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (pcm) {
+        if (g_alsa.pcm_drop) g_alsa.pcm_drop(pcm);
+        if (g_alsa.pcm_close) g_alsa.pcm_close(pcm);
+        pcm = NULL;
+    }
+
+    __atomic_store_n(&d->exited, 1, __ATOMIC_RELEASE);
+    int prev_det = __atomic_exchange_n(&d->detached, 2, __ATOMIC_ACQ_REL);
+    if (prev_det == 1) {
+        free(d->s16_buf);
+        free(d->buf);
+        free(d);
+    }
+    return NULL;
+}
+
+OsAlsaBtDev *os_alsa_bt_open(int rate, int want_24bit, OsAlsaDsdCallback cb, void *userdata) {
+    if (!cb || !load_alsa_api()) return NULL;
+    if (rate < 8000 || rate > 192000) rate = 48000;
+
+    OsAlsaBtDev *d = calloc(1, sizeof(*d));
+    if (!d) return NULL;
+    snprintf(d->dev_name, sizeof(d->dev_name), "bluealsa");
+    d->rate = rate;
+    d->want_24bit = want_24bit ? 1 : 0;
+    d->hw_bits = want_24bit ? 24 : 16;
+    d->bytes_per_frame = want_24bit ? 8 : 4;
+    d->period_frames = (rate >= 88200) ? 2048 : 1024;
+    d->cb = cb;
+    d->userdata = userdata;
+    d->buf_bytes = d->period_frames * d->bytes_per_frame;
+    d->buf = calloc(1, (size_t)d->buf_bytes);
+    d->s16_buf = calloc((size_t)d->period_frames * 2u, sizeof(int16_t));
+    if (!d->buf || !d->s16_buf) {
+        free(d->s16_buf);
+        free(d->buf);
+        free(d);
+        return NULL;
+    }
+    d->paused = 1;
+
+    if (pthread_create(&d->thr, NULL, alsa_bt_writer_thread, d) != 0) {
+        free(d->s16_buf);
+        free(d->buf);
+        free(d);
+        return NULL;
+    }
+    d->thr_ok = 1;
+    return d;
+}
+
+void os_alsa_bt_close(OsAlsaBtDev *dev) {
+    if (!dev) return;
+    __atomic_store_n(&dev->quit, 1, __ATOMIC_RELEASE);
+    if (dev->thr_ok) {
+        /* Bounded 300ms wait so BlueALSA D-Bus stall can NEVER freeze UI/startup/exit */
+        for (int i = 0; i < 30 && !__atomic_load_n(&dev->exited, __ATOMIC_ACQUIRE); i++) {
+            usleep(10000);
+        }
+        int prev_det = __atomic_exchange_n(&dev->detached, 1, __ATOMIC_ACQ_REL);
+        if (prev_det == 2 || __atomic_load_n(&dev->exited, __ATOMIC_ACQUIRE)) {
+            pthread_join(dev->thr, NULL);
+            free(dev->s16_buf);
+            free(dev->buf);
+            free(dev);
+        } else {
+            fprintf(stderr, "[AUDIO] BT close exceeded 300ms, detaching cleanup thread\n");
+            pthread_detach(dev->thr);
+        }
+        return;
+    }
+    free(dev->s16_buf);
+    free(dev->buf);
+    free(dev);
+}
+
+void os_alsa_bt_pause(OsAlsaBtDev *dev, int pause_on) {
+    if (!dev) return;
+    __atomic_store_n(&dev->paused, pause_on ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+int os_alsa_bt_bytes_per_frame(const OsAlsaBtDev *dev) {
+    return dev ? dev->bytes_per_frame : 4;
+}
+
+int os_alsa_bt_hw_bits(const OsAlsaBtDev *dev) {
+    return dev ? dev->hw_bits : 16;
+}
+
+int os_alsa_bt_rate(const OsAlsaBtDev *dev) {
+    return dev ? dev->rate : 0;
+}
+
+int os_alsa_bt_period_frames(const OsAlsaBtDev *dev) {
+    return dev ? dev->period_frames : 1024;
+}
+
+const char *os_alsa_bt_dev_name(const OsAlsaBtDev *dev) {
+    return dev ? dev->dev_name : "bluealsa";
 }

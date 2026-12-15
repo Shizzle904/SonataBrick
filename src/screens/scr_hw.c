@@ -57,14 +57,35 @@ static int       g_os_warn_need_eco = 0;
 
 /* OptPopup tags for SCR_HW multi-option rows */
 enum {
-    HWPOP_LED  = 101,
-    HWPOP_ECO  = 102,
-    HWPOP_CPU  = 103,
-    HWPOP_UV   = 104,
-    HWPOP_MULT = 105,
-    HWPOP_HR   = 106,
-    HWPOP_DSD  = 107
+    HWPOP_LED     = 101,
+    HWPOP_ECO     = 102,
+    HWPOP_CPU     = 103,
+    HWPOP_UV      = 104,
+    HWPOP_MULT    = 105,
+    HWPOP_HR      = 106,
+    HWPOP_DSD     = 107,
+    HWPOP_BT_GAIN = 108
 };
+
+static const char *bt_gain_mode_label(int m) {
+    switch (m) {
+    case 1:  return TR("+3 dB (动态响度 · 轻度)", "+3 dB (Dyn Loudness · Mild)");
+    case 2:  return TR("+6 dB (动态响度 · 推荐)", "+6 dB (Dyn Loudness · Boost)");
+    case 3:  return TR("+9 dB (动态响度 · 强力)", "+9 dB (Dyn Loudness · Strong)");
+    default: return TR("关闭 (1.0x 原生直出)", "Off (1.0x Bit-Exact)");
+    }
+}
+
+static void apply_bt_gain_mode(int next) {
+    if (next < 0) next = 0;
+    if (next > 3) next = 3;
+    g_bt_gain_mode = next;
+    settings_save();
+    sync_bt_master_gain();
+    char msg[120];
+    snprintf(msg, sizeof(msg), TR("蓝牙动态响度: %s", "BT Dynamic Loudness: %s"), bt_gain_mode_label(next));
+    ui_toast(msg);
+}
 
 static void fmt_rate_khz(int hz, char *out, size_t n) {
     if (hz <= 0) { snprintf(out, n, "--"); return; }
@@ -307,7 +328,7 @@ static void draw_hw_tabs(int cr, int cg, int cb, int ar, int ag, int ab) {
     const char *labels[HW_TAB_COUNT] = {
         TR("电源与性能", "Power & CPU"),
         TR("SoC 超采样", "SoC Oversample"),
-        TR("USB 音频", "USB Audio")
+        TR("USB / 蓝牙", "USB / BT")
     };
     int bar_x = S(28), bar_y = S(68), bar_w = W - S(56), bar_h = S(44);
     fill_round(bar_x, bar_y, bar_w, bar_h, S(10), cr, cg, cb, 220);
@@ -421,7 +442,9 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
         fmt_rate_khz(ainfo.src_sample_rate, sr_in, sizeof(sr_in));
         fmt_rate_khz(ainfo.sample_rate, sr_out, sizeof(sr_out));
         os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb_live, sizeof(cb_live));
-        const char *dev_tag = (ainfo.out_route == ENGINE_ROUTE_USB) ? "USB" : TR("内置", "Built-in");
+        const char *dev_tag = (ainfo.out_route == ENGINE_ROUTE_USB) ? "USB"
+                            : (ainfo.out_route == ENGINE_ROUTE_BT ? (ainfo.bt_codec[0] ? ainfo.bt_codec : "BT")
+                                                                  : TR("内置", "Built-in"));
         if (ainfo.os_is_native_dsd) {
             snprintf(l1, sizeof(l1), TR("实时链路: %s %s  \xE2\x86\x92  Native %s (%s hw 直驱)",
                                         "Live Chain: %s %s  \xE2\x86\x92  Native %s (%s hw)"),
@@ -432,7 +455,7 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
                      ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, cb_live, sr_out,
                      ainfo.hw_bit_depth, ainfo.direct_hw ? " hw" : "");
         } else if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
-            int cross_44_48 = (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT &&
+            int cross_44_48 = ((ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT || ainfo.out_route == ENGINE_ROUTE_BT) &&
                                ainfo.src_sample_rate > 0 && (ainfo.src_sample_rate % 44100) == 0 &&
                                (ainfo.sample_rate % 48000) == 0);
             if (cross_44_48) {
@@ -452,6 +475,14 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
                      dev_tag, ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, sr_out,
                      ainfo.hw_bit_depth);
         }
+    } else if (!ust.connected && ust.bt_connected) {
+        char sr_bt[24];
+        fmt_rate_khz(ust.bt_sample_rate > 0 ? ust.bt_sample_rate : 48000, sr_bt, sizeof(sr_bt));
+        snprintf(l1, sizeof(l1), TR("实时链路: 蓝牙 %s 就绪 (%.24s · %d-bit %s · 支持 PCM 超采样)",
+                                    "Live Chain: BT %s Ready (%.24s · %d-bit %s · PCM OS)"),
+                 ust.bt_codec[0] ? ust.bt_codec : "A2DP",
+                 ust.bt_dev_name[0] ? ust.bt_dev_name : "Bluetooth",
+                 ust.bt_bit_depth > 0 ? ust.bt_bit_depth : 16, sr_bt);
     } else if (!ust.connected) {
         snprintf(l1, sizeof(l1), TR("实时链路: 内置声卡独占就绪 (%s · 24-bit 44.1~192k · 无 DSD)",
                                     "Live Chain: Built-in Direct Ready (%s · 24-bit 44.1-192k · PCM only)"),
@@ -473,6 +504,14 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
                                     "Current Power: CPU %s · Eco %s · DAC DSD: DoP"),
                  platform_cpu_mode_label(platform_cpu_get_mode()),
                  platform_eco_mode_label(platform_eco_get_mode()));
+    } else if (ust.bt_connected) {
+        snprintf(l2, sizeof(l2), TR("性能: 亮屏 %s · 息屏 %s · 蓝牙 %s %d-bit/%d Hz",
+                                    "Power: CPU %s · Eco %s · BT %s %d-bit/%d Hz"),
+                 platform_cpu_mode_label(platform_cpu_get_mode()),
+                 platform_eco_mode_label(platform_eco_get_mode()),
+                 ust.bt_codec[0] ? ust.bt_codec : "A2DP",
+                 ust.bt_bit_depth > 0 ? ust.bt_bit_depth : 16,
+                 ust.bt_sample_rate > 0 ? ust.bt_sample_rate : 48000);
     } else {
         snprintf(l2, sizeof(l2), TR("性能: 亮屏 %s · 息屏 %s · 内置支持 44.1/48/96/192k (无 DSD)",
                                     "Power: CPU %s · Eco %s · Built-in 44.1/48/96/192k (No DSD)"),
@@ -480,7 +519,16 @@ static void draw_tab_oversample(int cr, int cg, int cb, int sr_, int sg_, int sb
                  platform_eco_mode_label(platform_eco_get_mode()));
     }
 
-    if (om->is_dsd && !ust.connected) {
+    if (om->is_dsd && !ust.connected && ust.bt_connected) {
+        snprintf(l3, sizeof(l3), "%s", TR("⚠ 蓝牙无 DSD，已安全回退 PCM 超采样 (DSD 偏好保留供 USB DAC)",
+                                          "⚠ BT has no DSD -> PCM oversample (DSD kept for USB DAC)"));
+    } else if (!ust.connected && ust.bt_connected && g_os_out_mode == OS_OUT_PCM && !deficit) {
+        snprintf(l3, sizeof(l3), TR("提示: 蓝牙 %s 目标 %d Hz/%d-bit，已启用前置滤波超采样输出",
+                                    "Note: BT %s target %d Hz/%d-bit; pre-filter oversampling active"),
+                 ust.bt_codec[0] ? ust.bt_codec : "A2DP",
+                 ust.bt_sample_rate > 0 ? ust.bt_sample_rate : 48000,
+                 ust.bt_bit_depth > 0 ? ust.bt_bit_depth : 16);
+    } else if (om->is_dsd && !ust.connected) {
         snprintf(l3, sizeof(l3), "%s", TR("⚠ 内置无 DSD，已安全回退 PCM 192k (DSD 偏好保留供 USB DAC)",
                                           "⚠ Built-in has no DSD -> PCM 192k (DSD kept for USB DAC)"));
     } else if (!ust.connected && g_os_out_mode == OS_OUT_PCM && !deficit) {
@@ -651,6 +699,17 @@ static void draw_tab_usb(int cr, int cg, int cb, int sr_, int sg_, int sb_, int 
                                     "Global USB EQ: %s · Link: %s"),
                  ust.eq_enabled ? ust.active_preset_name : TR("已旁路 (Bit-Exact)", "Bypass"),
                  g_usb_cfg.enabled ? TR("开启", "On") : TR("关闭", "Off"));
+    } else if (ust.bt_connected) {
+        char sr_s[24];
+        fmt_rate_khz(ainfo.sample_rate > 0 ? ainfo.sample_rate : (ust.bt_sample_rate > 0 ? ust.bt_sample_rate : 48000), sr_s, sizeof(sr_s));
+        snprintf(u1, sizeof(u1), TR("已连接蓝牙音频: %s (%s)", "Connected BT Audio: %s (%s)"),
+                 ust.bt_dev_name[0] ? ust.bt_dev_name : "Bluetooth",
+                 ust.bt_codec[0] ? ust.bt_codec : "A2DP");
+        snprintf(u2, sizeof(u2), TR("蓝牙通路: BlueALSA · %d-bit · %s · 同步支持 PCM 超采样",
+                                    "BT Path: BlueALSA · %d-bit · %s · PCM Oversampling Ready"),
+                 ainfo.hw_bit_depth > 0 ? ainfo.hw_bit_depth : (ust.bt_bit_depth > 0 ? ust.bt_bit_depth : 16), sr_s);
+        snprintf(u3, sizeof(u3), "%s", TR("播放器内置 10 段 EQ 生效 · 插入 USB DAC 自动优先切换 USB",
+                                          "Player 10-band EQ active · USB DAC takes priority when plugged"));
     } else if (ust.daemon_alive) {
         char sr_s[24];
         fmt_rate_khz(ainfo.sample_rate > 0 ? ainfo.sample_rate : 44100, sr_s, sizeof(sr_s));
@@ -678,22 +737,31 @@ static void draw_tab_usb(int cr, int cg, int cb, int sr_, int sg_, int sb_, int 
                      : TR("未检测到 UsbAudioBrick 安装目录", "UsbAudioBrick not installed"));
         u3[0] = '\0';
     }
-    draw_text(F_M, u1, S(48), S(136), W - S(96), 0, (ust.daemon_alive && ust.connected) ? ACCENT : WHITE);
+    draw_text(F_M, u1, S(48), S(136), W - S(96), 0, ((ust.daemon_alive && ust.connected) || ust.bt_connected) ? ACCENT : WHITE);
     draw_text(F_S, u2, S(48), S(176), W - S(96), 0, GRAY);
     if (u3[0]) draw_text(F_S, u3, S(48), S(208), W - S(96), 0, COL_BLUE);
 
-    const char *items[3] = {
+    const char *items[4] = {
+        TR("蓝牙动态响度补偿 (无削波)", "BT Dynamic Loudness (No-Clip)"),
         TR("打开完整 USB 音频联动设置  \xE2\x80\xBA", "Open Full USB Audio Settings  \xE2\x80\xBA"),
         TR("查看 USB DAC 硬件格式与实时 hw_params  \xE2\x80\xBA", "View USB DAC Formats & Live hw_params  \xE2\x80\xBA"),
         TR("切换至「SoC 超采样」标签  \xE2\x80\xBA", "Jump to SoC Oversampling Tab  \xE2\x80\xBA")
     };
     int fh = fonts[F_M] ? TTF_FontHeight(fonts[F_M]) : S(30);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         int ry = S(274) + i * S(70);
         int sel = (i == g_hw_sel[HW_TAB_USB]);
         draw_card_box(S(28), ry, W - S(56), S(60), S(10), sel,
                       sel ? sr_ : cr, sel ? sg_ : cg, sel ? sb_ : cb, ar, ag, ab);
-        draw_text(F_M, items[i], S(52), ry + (S(60) - fh) / 2, W - S(104), 0, sel ? WHITE : GRAY);
+        if (i == 0) {
+            char gv[96];
+            snprintf(gv, sizeof(gv), "%s  \xE2\x80\xBA", bt_gain_mode_label(g_bt_gain_mode));
+            draw_text(F_M, items[i], S(52), ry + (S(60) - fh) / 2, S(430), 0, sel ? WHITE : GRAY);
+            draw_text(F_M, gv, W - S(52), ry + (S(60) - fh) / 2, S(440), 2,
+                      sel ? WHITE : (g_bt_gain_mode > 0 ? ACCENT : DIM));
+        } else {
+            draw_text(F_M, items[i], S(52), ry + (S(60) - fh) / 2, W - S(104), 0, sel ? WHITE : GRAY);
+        }
     }
 }
 
@@ -1204,9 +1272,10 @@ void hw_screen_press(int bt) {
             else if (tag == HWPOP_ECO)  apply_power_eco((EcoMode)chosen);
             else if (tag == HWPOP_CPU)  apply_power_cpu((CpuMode)chosen);
             else if (tag == HWPOP_UV)   apply_power_uv((CpuUvMode)chosen);
-            else if (tag == HWPOP_MULT) apply_os_mult((OsMult)chosen);
-            else if (tag == HWPOP_HR)   apply_os_headroom((OsHeadroomMode)chosen);
-            else if (tag == HWPOP_DSD)  apply_os_dsd_mode((OsDsdMode)chosen);
+            else if (tag == HWPOP_MULT)    apply_os_mult((OsMult)chosen);
+            else if (tag == HWPOP_HR)      apply_os_headroom((OsHeadroomMode)chosen);
+            else if (tag == HWPOP_DSD)     apply_os_dsd_mode((OsDsdMode)chosen);
+            else if (tag == HWPOP_BT_GAIN) apply_bt_gain_mode(chosen);
         }
         return;
     }
@@ -1279,7 +1348,7 @@ void hw_screen_press(int bt) {
         return;
     }
 
-    static const int TAB_COUNTS[HW_TAB_COUNT] = { 7, 5, 3 };
+    static const int TAB_COUNTS[HW_TAB_COUNT] = { 7, 5, 4 };
     int cnt = TAB_COUNTS[g_hw_tab];
 
     switch (bt) {
@@ -1298,10 +1367,12 @@ void hw_screen_press(int bt) {
     case BT_LEFT:
         if (g_hw_tab == HW_TAB_POWER) step_power_item(g_hw_sel[HW_TAB_POWER], -1, 0);
         else if (g_hw_tab == HW_TAB_OS) step_os_item(g_hw_sel[HW_TAB_OS], -1, 0);
+        else if (g_hw_tab == HW_TAB_USB && g_hw_sel[HW_TAB_USB] == 0) apply_bt_gain_mode((g_bt_gain_mode + 3) % 4);
         break;
     case BT_RIGHT:
         if (g_hw_tab == HW_TAB_POWER) step_power_item(g_hw_sel[HW_TAB_POWER], 1, 0);
         else if (g_hw_tab == HW_TAB_OS) step_os_item(g_hw_sel[HW_TAB_OS], 1, 0);
+        else if (g_hw_tab == HW_TAB_USB && g_hw_sel[HW_TAB_USB] == 0) apply_bt_gain_mode((g_bt_gain_mode + 1) % 4);
         break;
     case BT_A:
         if (g_hw_tab == HW_TAB_POWER) {
@@ -1311,6 +1382,11 @@ void hw_screen_press(int bt) {
         } else {
             int s = g_hw_sel[HW_TAB_USB];
             if (s == 0) {
+                const char *opts[4];
+                for (int i = 0; i < 4; i++) opts[i] = bt_gain_mode_label(i);
+                opt_popup_open(HWPOP_BT_GAIN, TR("蓝牙动态响度补偿 (无削波)", "BT Dynamic Loudness (No-Clip)"),
+                               opts, 4, g_bt_gain_mode);
+            } else if (s == 1) {
                 if (usbaudio_link_daemon_alive()) {
                     g_usb_prev_scr = SCR_HW;
                     g_usb_sel = 0;
@@ -1323,7 +1399,7 @@ void hw_screen_press(int bt) {
                 } else {
                     ui_toast(TR("未安装 UsbAudioBrick", "UsbAudioBrick not installed"));
                 }
-            } else if (s == 1) {
+            } else if (s == 2) {
                 g_usb_prev_scr = SCR_HW;
                 open_usb_dac_detail();
             } else {

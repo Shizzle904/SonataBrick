@@ -96,10 +96,11 @@ void settings_save(void) {
             themes[theme_cur].name, vis_mode, platform_led_get_mode() != LED_MODE_OFF ? 1 : 0,
             (int)platform_led_get_mode(), g_ui_lang == LANG_ZH ? "zh" : "en",
             g_keep_awake_cfg, (int)platform_eco_get_mode(), (int)platform_cpu_uv_get_mode(), (int)platform_cpu_get_mode());
-    fprintf(f, "usb_link_enabled=%d\nusb_hi_res_32bit=%d\nusb_native_rate=%d\nusb_hotplug_mode=%d\nusb_dim_eq_preset=%d\nusb_bypass_builtin_eq=%d\nos_out_mode=%d\nos_filter=%d\nos_mult=%d\nos_dsd_mode=%d\nos_headroom=%d\nreplaygain=%d\nsort_mode=%d\nlrc_view=%d\neq=",
+    fprintf(f, "usb_link_enabled=%d\nusb_hi_res_32bit=%d\nusb_native_rate=%d\nusb_hotplug_mode=%d\nusb_dim_eq_preset=%d\nusb_bypass_builtin_eq=%d\nos_out_mode=%d\nos_filter=%d\nos_mult=%d\nos_dsd_mode=%d\nos_headroom=%d\nbt_gain=%d\nreplaygain=%d\nsort_mode=%d\nlrc_view=%d\neq=",
             g_usb_cfg.enabled, g_usb_cfg.hi_res_32bit, g_usb_cfg.native_rate,
             g_usb_cfg.hotplug_mode, g_usb_cfg.dim_eq_preset, g_usb_cfg.auto_bypass_builtin_eq,
             (int)g_os_out_mode, (int)g_os_filter, (int)g_os_mult, (int)g_os_dsd_mode, g_os_headroom,
+            g_bt_gain_mode,
             (int)engine_get_replaygain_mode(), (int)browse_get_sort(), g_lrc_view);
     for (int k = 0; k < 10; k++) fprintf(f, "%d%s", (int)lroundf(engine_eq_get(k)), k < 9 ? "," : "\n");
     fflush(f);
@@ -174,6 +175,12 @@ void settings_load(void) {
         else if (!strncmp(line, "os_headroom=", 12)) {
             int m = atoi(line + 12);
             if (m >= 0 && m < OS_HR_COUNT) g_os_headroom = m;
+        }
+        else if (!strncmp(line, "bt_gain=", 8)) {
+            int m = atoi(line + 8);
+            if (m < 0) m = 0;
+            if (m > 3) m = 3;
+            g_bt_gain_mode = m;
         }
         else if (!strncmp(line, "replaygain=", 11)) {
             int m = atoi(line + 11);

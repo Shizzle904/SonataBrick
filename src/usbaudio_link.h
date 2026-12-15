@@ -27,7 +27,10 @@ typedef enum {
     USB_HOTPLUG_DISCONNECTED,
     USB_HOTPLUG_DAEMON_LOST,
     USB_HOTPLUG_HP_PLUGGED,
-    USB_HOTPLUG_HP_UNPLUGGED
+    USB_HOTPLUG_HP_UNPLUGGED,
+    USB_HOTPLUG_BT_CONNECTED,
+    USB_HOTPLUG_BT_DISCONNECTED,
+    USB_HOTPLUG_BT_CODEC_CHANGED
 } UsbHotplugEvent;
 
 typedef enum {
@@ -99,6 +102,14 @@ typedef struct {
     int    builtin_active_preset_idx;
     char   builtin_active_preset_id[32];
     char   builtin_active_preset_name[48];
+
+    /* Bluetooth HD Audio (BtAudioBrick / BlueALSA) live link state */
+    int    bt_connected;
+    char   bt_dev_name[64];
+    char   bt_codec[24];
+    char   bt_format[24];
+    int    bt_sample_rate;
+    int    bt_bit_depth;
 } UsbLinkState;
 
 void        usbaudio_link_init(void);

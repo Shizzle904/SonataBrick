@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -26,6 +27,100 @@ static int          g_prev_alive = 0;
 static int          g_prev_connected = 0;
 static int          g_prev_card = -1;
 static int          g_prev_hp = 0;
+static int          g_prev_bt_connected = 0;
+static int          g_prev_bt_rate = 0;
+static char         g_prev_bt_codec[24] = "";
+static struct stat  g_bt_state_stamp;
+
+static void parse_btaudio_state(int force) {
+    const char *bt_path = "/tmp/btaudio_state.json";
+    struct stat st;
+    if (stat(bt_path, &st) != 0) {
+        g_usblink_state.bt_connected = 0;
+        g_usblink_state.bt_dev_name[0] = '\0';
+        g_usblink_state.bt_codec[0] = '\0';
+        g_usblink_state.bt_format[0] = '\0';
+        g_usblink_state.bt_sample_rate = 0;
+        g_usblink_state.bt_bit_depth = 0;
+        return;
+    }
+    int bt_alive = 0;
+    {
+        FILE *pf = fopen("/tmp/btaudio_daemon.pid", "re");
+        if (pf) {
+            int bpid = 0;
+            if (fscanf(pf, "%d", &bpid) == 1 && bpid > 1 && kill((pid_t)bpid, 0) == 0) bt_alive = 1;
+            fclose(pf);
+        }
+    }
+    if (!bt_alive) {
+        g_usblink_state.bt_connected = 0;
+        g_usblink_state.bt_sample_rate = 0;
+        g_usblink_state.bt_bit_depth = 0;
+        return;
+    }
+    if (!force &&
+        st.st_ino == g_bt_state_stamp.st_ino &&
+        st.st_mtime == g_bt_state_stamp.st_mtime &&
+        st.st_size == g_bt_state_stamp.st_size) {
+        return;
+    }
+    g_bt_state_stamp = st;
+
+    FILE *fp = fopen(bt_path, "rb");
+    if (!fp) return;
+    char buf[2048];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+
+    cJSON *root = cJSON_Parse(buf);
+    if (!root) return;
+
+    int conn = 0;
+    cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "connected");
+    if (cJSON_IsBool(v)) conn = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) conn = v->valueint ? 1 : 0;
+
+    g_usblink_state.bt_connected = conn;
+    if (conn) {
+        v = cJSON_GetObjectItemCaseSensitive(root, "dev_name");
+        if (cJSON_IsString(v) && v->valuestring && v->valuestring[0]) {
+            snprintf(g_usblink_state.bt_dev_name, sizeof(g_usblink_state.bt_dev_name), "%s", v->valuestring);
+        } else {
+            snprintf(g_usblink_state.bt_dev_name, sizeof(g_usblink_state.bt_dev_name), "Bluetooth Audio");
+        }
+        v = cJSON_GetObjectItemCaseSensitive(root, "active_codec");
+        if (cJSON_IsString(v) && v->valuestring) {
+            snprintf(g_usblink_state.bt_codec, sizeof(g_usblink_state.bt_codec), "%s", v->valuestring);
+        } else {
+            snprintf(g_usblink_state.bt_codec, sizeof(g_usblink_state.bt_codec), "A2DP");
+        }
+        v = cJSON_GetObjectItemCaseSensitive(root, "format");
+        if (cJSON_IsString(v) && v->valuestring) {
+            snprintf(g_usblink_state.bt_format, sizeof(g_usblink_state.bt_format), "%s", v->valuestring);
+        } else {
+            snprintf(g_usblink_state.bt_format, sizeof(g_usblink_state.bt_format), "S16_LE");
+        }
+        v = cJSON_GetObjectItemCaseSensitive(root, "sample_rate");
+        int sr = (cJSON_IsNumber(v) && v->valueint >= 8000) ? v->valueint : 48000;
+        g_usblink_state.bt_sample_rate = sr;
+        int bd = 16;
+        if (strstr(g_usblink_state.bt_format, "32") || strstr(g_usblink_state.bt_format, "24") ||
+            strcasecmp(g_usblink_state.bt_codec, "LDAC") == 0 ||
+            strcasecmp(g_usblink_state.bt_codec, "aptX-HD") == 0) {
+            bd = 24;
+        }
+        g_usblink_state.bt_bit_depth = bd;
+    } else {
+        g_usblink_state.bt_dev_name[0] = '\0';
+        g_usblink_state.bt_codec[0] = '\0';
+        g_usblink_state.bt_format[0] = '\0';
+        g_usblink_state.bt_sample_rate = 0;
+        g_usblink_state.bt_bit_depth = 0;
+    }
+    cJSON_Delete(root);
+}
 
 static int detect_builtin_card_index(void) {
     for (int i = 0; i < 8; i++) {
@@ -283,6 +378,7 @@ void usbaudio_link_init(void) {
         g_usblink_state.app_installed = 1;
     }
     memset(&g_state_stamp, 0, sizeof(g_state_stamp));
+    memset(&g_bt_state_stamp, 0, sizeof(g_bt_state_stamp));
     g_last_poll_ms = 0;
     g_last_app_probe_ms = 0;
 
@@ -291,6 +387,9 @@ void usbaudio_link_init(void) {
     g_prev_connected = g_usblink_state.connected;
     g_prev_card = g_usblink_state.card_index;
     g_prev_hp = g_usblink_state.hp_plugged;
+    g_prev_bt_connected = g_usblink_state.bt_connected;
+    g_prev_bt_rate = g_usblink_state.bt_sample_rate;
+    snprintf(g_prev_bt_codec, sizeof(g_prev_bt_codec), "%s", g_usblink_state.bt_codec);
 }
 
 void usbaudio_link_shutdown(void) {
@@ -359,22 +458,30 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
         }
     }
 
+    parse_btaudio_state(force);
+
     if (out_event) {
         if (g_prev_alive && !alive) {
             *out_event = USB_HOTPLUG_DAEMON_LOST;
-        } else if (alive) {
-            if (!g_prev_connected && g_usblink_state.connected && g_usblink_state.card_index >= 0) {
-                *out_event = USB_HOTPLUG_CONNECTED;
-            } else if (g_prev_connected && !g_usblink_state.connected) {
-                *out_event = USB_HOTPLUG_DISCONNECTED;
-            } else if (g_prev_connected && g_usblink_state.connected &&
-                       g_usblink_state.card_index != g_prev_card && g_usblink_state.card_index >= 0) {
-                *out_event = USB_HOTPLUG_CONNECTED;
-            } else if (!g_usblink_state.connected && g_prev_hp && !g_usblink_state.hp_plugged) {
-                *out_event = USB_HOTPLUG_HP_UNPLUGGED;
-            } else if (!g_usblink_state.connected && !g_prev_hp && g_usblink_state.hp_plugged) {
-                *out_event = USB_HOTPLUG_HP_PLUGGED;
-            }
+        } else if (alive && !g_prev_connected && g_usblink_state.connected && g_usblink_state.card_index >= 0) {
+            *out_event = USB_HOTPLUG_CONNECTED;
+        } else if (alive && g_prev_connected && !g_usblink_state.connected) {
+            *out_event = USB_HOTPLUG_DISCONNECTED;
+        } else if (alive && g_prev_connected && g_usblink_state.connected &&
+                   g_usblink_state.card_index != g_prev_card && g_usblink_state.card_index >= 0) {
+            *out_event = USB_HOTPLUG_CONNECTED;
+        } else if (!g_usblink_state.connected && !g_prev_bt_connected && g_usblink_state.bt_connected) {
+            *out_event = USB_HOTPLUG_BT_CONNECTED;
+        } else if (!g_usblink_state.connected && g_prev_bt_connected && !g_usblink_state.bt_connected) {
+            *out_event = USB_HOTPLUG_BT_DISCONNECTED;
+        } else if (!g_usblink_state.connected && g_prev_bt_connected && g_usblink_state.bt_connected &&
+                   (g_usblink_state.bt_sample_rate != g_prev_bt_rate ||
+                    strcmp(g_usblink_state.bt_codec, g_prev_bt_codec) != 0)) {
+            *out_event = USB_HOTPLUG_BT_CODEC_CHANGED;
+        } else if (alive && !g_usblink_state.connected && !g_usblink_state.bt_connected && g_prev_hp && !g_usblink_state.hp_plugged) {
+            *out_event = USB_HOTPLUG_HP_UNPLUGGED;
+        } else if (alive && !g_usblink_state.connected && !g_usblink_state.bt_connected && !g_prev_hp && g_usblink_state.hp_plugged) {
+            *out_event = USB_HOTPLUG_HP_PLUGGED;
         }
     }
 
@@ -382,6 +489,9 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
     g_prev_connected = g_usblink_state.connected;
     g_prev_card = g_usblink_state.card_index;
     g_prev_hp = g_usblink_state.hp_plugged;
+    g_prev_bt_connected = g_usblink_state.bt_connected;
+    g_prev_bt_rate = g_usblink_state.bt_sample_rate;
+    snprintf(g_prev_bt_codec, sizeof(g_prev_bt_codec), "%s", g_usblink_state.bt_codec);
 }
 
 int usbaudio_link_app_installed(void) {

@@ -295,19 +295,62 @@ static void *hotkey_main(void *a) {
     int fd = open("/dev/input/js0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return NULL;
     unsigned down = 0;
+    /* D-pad hat state, decoded from js0 axes 6/7 (ABS_HAT0X/ABS_HAT0Y). Seeded to the
+     * centred value so the first SDL_JOYHATMOTION we push is a clean neutral->press edge. */
+    int hat_x = 0, hat_y = 0;
+    int hat_val = -1;
     while (!bg_thr_quit) {
         struct pollfd p = { fd, POLLIN, 0 };
         if (poll(&p, 1, 50) > 0) {
             struct jsev e;
             while (!bg_thr_quit && read(fd, &e, sizeof e) == (ssize_t)sizeof e) {
-                if ((e.type & 0x7f) != 1) continue;                     /* buttons only */
-                if (dbg) {
-                    FILE *f = fopen("input.log", "a");
-                    if (f) { fprintf(f, "js button=%d value=%d\n", e.number, e.value); fclose(f); }
-                }
-                for (int i = BT_A; i < BT_COUNT; i++) {
-                    if (jsmap[i] == e.number) {
-                        if (e.value) down |= 1u << i; else down &= ~(1u << i);
+                const uint8_t et = e.type & 0x7f;                 /* strip JS_EVENT_INIT flag */
+                if (et == 1) {                                    /* ---- button ---- */
+                    if (dbg) {
+                        FILE *f = fopen("input.log", "a");
+                        if (f) { fprintf(f, "js button=%d value=%d\n", e.number, e.value); fclose(f); }
+                    }
+                    for (int i = BT_A; i < BT_COUNT; i++) {
+                        if (jsmap[i] == e.number) {
+                            if (e.value) down |= 1u << i; else down &= ~(1u << i);
+                        }
+                    }
+                    if (!bg) {
+                        SDL_Event sev; SDL_zero(sev);
+                        sev.type = e.value ? SDL_JOYBUTTONDOWN : SDL_JOYBUTTONUP;
+                        sev.jbutton.which = 0;
+                        sev.jbutton.button = e.number;
+                        sev.jbutton.state = e.value ? 1 : 0;
+                        SDL_PushEvent(&sev);
+                    }
+                } else if (et == 2) {                             /* ---- axis ---- */
+                    if (!bg) {
+                        SDL_Event sev; SDL_zero(sev);
+                        sev.type = SDL_JOYAXISMOTION;
+                        sev.jaxis.which = 0;
+                        sev.jaxis.axis = e.number;
+                        sev.jaxis.value = e.value;
+                        SDL_PushEvent(&sev);
+                    }
+                    /* js0 maps ABS_HAT0X->axis 6 and ABS_HAT0Y->axis 7 (-1/0/+1). Combine
+                     * them into one SDL_JOYHATMOTION so process_event() sees a real hat. */
+                    if (e.number == 6) hat_x = e.value;
+                    else if (e.number == 7) hat_y = e.value;
+                    if (e.number == 6 || e.number == 7) {
+                        int hv = 0;
+                        if (hat_x < 0) hv |= SDL_HAT_LEFT; else if (hat_x > 0) hv |= SDL_HAT_RIGHT;
+                        if (hat_y < 0) hv |= SDL_HAT_UP;   else if (hat_y > 0) hv |= SDL_HAT_DOWN;
+                        if (hv != hat_val) {
+                            hat_val = hv;
+                            if (!bg) {
+                                SDL_Event sev; SDL_zero(sev);
+                                sev.type = SDL_JOYHATMOTION;
+                                sev.jhat.which = 0;
+                                sev.jhat.hat = 0;
+                                sev.jhat.value = (Uint8)hv;
+                                SDL_PushEvent(&sev);
+                            }
+                        }
                     }
                 }
                 for (int k = 0; k < HK_N; k++) {

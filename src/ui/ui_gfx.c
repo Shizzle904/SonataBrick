@@ -872,7 +872,12 @@ static const char *FONT_PATHS[] = {
 };
 
 int gfx_init(void) {
-    if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) < 0) return -1;
+    /* VIDEO only — deliberately NO SDL_INIT_JOYSTICK. The Stock OS custom libSDL2 enables the
+     * SDL_UDEV hotplug thread; quitting/re-initialising the joystick subsystem on every
+     * enter_bg/leave_bg cycle deadlocks the whole system while a USB DAC HID joystick is present
+     * (guide §4.2). Gamepad input is read straight from /dev/input/js0 in hotkey_main()
+     * (input_ctl.c) and pushed into the SDL queue as joystick events instead. */
+    if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) return -1;
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
     int w = 1024, h = 768; SDL_DisplayMode dm;
     if (SDL_GetCurrentDisplayMode(0, &dm) == 0) { w = dm.w; h = dm.h; }
@@ -898,7 +903,8 @@ int gfx_init(void) {
         }
         globfree(&fg);
     }
-    for (int i = 0; i < SDL_NumJoysticks(); i++) SDL_JoystickOpen(i);
+    /* js0 (TRIMUI Player1) is opened by the persistent hotkey thread, not by SDL — see
+     * input_ctl.c. No SDL_JoystickOpen() loop: the joystick subsystem stays uninitialised. */
     round_gfx_prewarm();
     vis_lut_init();
     grid_layout();
@@ -919,5 +925,5 @@ void gfx_shutdown(void) {
     nfb = 0;
     if (ren) { SDL_DestroyRenderer(ren); ren = NULL; }
     if (win) { SDL_DestroyWindow(win); win = NULL; }
-    SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
